@@ -17,8 +17,7 @@ KNOT_TO_MS = 0.514444
 NM_TO_M = 1852.0
 KM_TO_M = 1000.0
 
-# Representative wind speeds for Beaufort forces (m/s).
-# Approximate midpoints of standard wind-speed ranges.
+# Representative Beaufort wind speeds (m/s)
 BEAUFORT_MS = {
     0: 0.0,
     1: 0.9,
@@ -213,8 +212,7 @@ st.sidebar.header("Input parameters")
 
 
 # --------------------------------------------------
-# WIND UNIT
-# Default: knots
+# WIND UNIT - DEFAULT KNOTS
 # --------------------------------------------------
 
 wind_unit = st.sidebar.selectbox(
@@ -257,8 +255,7 @@ U = wind_to_ms(wind_input, wind_unit)
 
 
 # --------------------------------------------------
-# FETCH UNIT
-# Default: nautical miles
+# FETCH UNIT - DEFAULT NAUTICAL MILES
 # --------------------------------------------------
 
 fetch_unit = st.sidebar.selectbox(
@@ -392,7 +389,11 @@ hs_b = hs_depth_limited(depth_m)
 # FINAL SIGNIFICANT WAVE HEIGHT
 # ==================================================
 
-hs = min(hs_f, hs_d, hs_b)
+hs = min(
+    hs_f,
+    hs_d,
+    hs_b
+)
 
 
 # ==================================================
@@ -402,7 +403,10 @@ hs = min(hs_f, hs_d, hs_b)
 # Period is limited by fetch and duration.
 # No shallow-water period transformation is applied.
 
-ts = min(ts_f, ts_d)
+ts = min(
+    ts_f,
+    ts_d
+)
 
 
 # ==================================================
@@ -538,7 +542,7 @@ fetch_values = np.linspace(
 
 
 # ==================================================
-# WAVE HEIGHT CHART
+# WAVE HEIGHT CHART - ALL LIMITS ENFORCED
 # ==================================================
 
 hs_fetch_curve = np.array([
@@ -546,61 +550,90 @@ hs_fetch_curve = np.array([
     for F in fetch_values
 ])
 
-hs_duration_curve = np.minimum(
-    hs_fetch_curve,
+# Constant duration limitation
+hs_duration_limit_curve = np.full(
+    len(fetch_values),
     hs_d
 )
 
-hs_final_curve = np.minimum(
-    hs_duration_curve,
+# Constant depth limitation
+hs_depth_limit_curve = np.full(
+    len(fetch_values),
+    hs_b
+)
+
+# Final curve cannot exceed any limitation
+hs_final_curve = np.minimum.reduce([
+    hs_fetch_curve,
+    hs_duration_limit_curve,
+    hs_depth_limit_curve
+])
+
+# Values at selected fetch
+selected_hs_fetch = hs_fetch(U, fetch_m)
+
+selected_hs_final = min(
+    selected_hs_fetch,
+    hs_d,
     hs_b
 )
 
 fig1, ax1 = plt.subplots(figsize=(10, 5))
 
+# Fetch-limited curve
 ax1.plot(
     fetch_values / 1000,
     hs_fetch_curve,
-    label="Fetch-limited",
+    label="Fetch-limited Hs",
     linewidth=2
 )
 
-ax1.plot(
-    fetch_values / 1000,
-    hs_duration_curve,
-    label="Fetch and duration-limited",
-    linewidth=2
+# Duration limit
+ax1.axhline(
+    hs_d,
+    linestyle="--",
+    label=f"Duration limit = {hs_d:.2f} m"
 )
 
-ax1.plot(
-    fetch_values / 1000,
-    hs_final_curve,
-    label="Including depth limitation",
-    linewidth=2
-)
-
+# Depth limit
 ax1.axhline(
     hs_b,
     linestyle="--",
-    label="Depth limit (breaker index 0.55)"
+    label=f"Depth limit = {hs_b:.2f} m"
 )
 
+# Final significant wave height
+ax1.plot(
+    fetch_values / 1000,
+    hs_final_curve,
+    label="Final significant Hs",
+    linewidth=3
+)
+
+# Selected fetch
 ax1.axvline(
     fetch_m / 1000,
     linestyle=":",
     label="Selected fetch"
 )
 
+# Selected final wave height
 ax1.scatter(
     [fetch_m / 1000],
-    [hs],
-    zorder=5
+    [selected_hs_final],
+    marker="o",
+    s=80,
+    zorder=5,
+    label=f"Final Hs = {selected_hs_final:.2f} m"
 )
 
 ax1.set_xlabel("Fetch (km)")
 ax1.set_ylabel("Significant wave height (m)")
-ax1.set_title("Significant Wave Height versus Fetch")
+ax1.set_title(
+    "SMB Significant Wave Height - All Limits Applied"
+)
 
+ax1.set_ylim(bottom=0)
 ax1.grid(True)
 ax1.legend()
 
@@ -631,11 +664,17 @@ ax2.plot(
     linewidth=2
 )
 
+ax2.axhline(
+    ts_d,
+    linestyle="--",
+    label=f"Duration period limit = {ts_d:.2f} s"
+)
+
 ax2.plot(
     fetch_values / 1000,
     ts_final_curve,
-    label="Fetch and duration-limited period",
-    linewidth=2
+    label="Final significant period",
+    linewidth=3
 )
 
 ax2.axvline(
@@ -647,13 +686,15 @@ ax2.axvline(
 ax2.scatter(
     [fetch_m / 1000],
     [ts],
-    zorder=5
+    zorder=5,
+    label=f"Final Ts = {ts:.2f} s"
 )
 
 ax2.set_xlabel("Fetch (km)")
 ax2.set_ylabel("Significant wave period (s)")
 ax2.set_title("Significant Wave Period versus Fetch")
 
+ax2.set_ylim(bottom=0)
 ax2.grid(True)
 ax2.legend()
 
