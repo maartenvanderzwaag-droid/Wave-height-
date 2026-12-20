@@ -4,646 +4,583 @@ import numpy as np
 import matplotlib.pyplot as plt
 import csv
 import io
+import math
 
-# ============================================================
-# SMB WAVE GENERATION AND DEPTH-LIMITED BREAKING
-# ============================================================
+# --------------------------------------------------
+# SMB WAVE CALCULATOR
+# --------------------------------------------------
+
+G = 9.81
+
+# Fixed significant breaker index
+GAMMA_BR = 0.55
+
+
+# --------------------------------------------------
+# SMB FETCH-LIMITED EQUATIONS
+# --------------------------------------------------
+
+def hs_fetch(U, F):
+    """Fetch-limited significant wave height (m)."""
+    if U <= 0 or F <= 0:
+        return 0.0
+
+    X = G * F / U**2
+
+    return (
+        (U**2 / G)
+        * 0.283
+        * np.tanh(0.0125 * X**0.42)
+    )
+
+
+def ts_fetch(U, F):
+    """Fetch-limited significant wave period (seconds)."""
+    if U <= 0 or F <= 0:
+        return 0.0
+
+    X = G * F / U**2
+
+    return (
+        (U / G)
+        * 7.54
+        * np.tanh(0.077 * X**0.25)
+    )
+
+
+# --------------------------------------------------
+# SMB MINIMUM DURATION EQUATION
+# --------------------------------------------------
+
+def minimum_duration_hours(U, log_X):
+    """
+    Minimum wind duration in hours.
+
+    log_X = ln(gF/U²)
+    """
+
+    exponent_term = (
+        0.0161 * log_X**2
+        - 0.3692 * log_X
+        + 2.2024
+    )
+
+    if exponent_term < 0:
+        return float("inf")
+
+    exponent = (
+        math.sqrt(exponent_term)
+        + 0.8798 * log_X
+    )
+
+    return (
+        0.00183
+        * (U / G)
+        * math.exp(exponent)
+    )
+
+
+# --------------------------------------------------
+# INVERT DURATION EQUATION
+# --------------------------------------------------
+
+def equivalent_fetch_from_duration(U, duration_hours):
+    """
+    Calculates the equivalent dimensionless fetch
+    corresponding to the specified wind duration.
+
+    Uses bisection to solve the SMB duration equation.
+    """
+
+    if U <= 0 or duration_hours <= 0:
+        return 0.0
+
+    low = -50.0
+    high = 50.0
+
+    # Check that the solution is bracketed
+    if minimum_duration_hours(U, low) > duration_hours:
+        return 0.0
+
+    for _ in range(150):
+        mid = (low + high) / 2
+
+        calculated_duration = minimum_duration_hours(
+            U, mid
+        )
+
+        if calculated_duration < duration_hours:
+            low = mid
+        else:
+            high = mid
+
+    log_X = (low + high) / 2
+
+    return math.exp(log_X)
+
+
+# --------------------------------------------------
+# DEPTH-LIMITED WAVE HEIGHT
+# --------------------------------------------------
+
+def hs_depth_limited(depth_m):
+    """
+    Significant breaker index is fixed at 0.55.
+    """
+
+    return GAMMA_BR * depth_m
+
+
+# --------------------------------------------------
+# STREAMLIT PAGE
+# --------------------------------------------------
 
 st.set_page_config(
-    page_title="SMB Wave Calculator",
+    page_title="SMB Wave Height Calculator",
     page_icon="🌊",
     layout="wide"
 )
 
-g = 9.81
-KNOT_TO_MS = 0.514444
-NM_TO_KM = 1.852
+st.title("SMB Wave Height Calculator")
 
-
-# ============================================================
-# 1. FETCH-LIMITED SMB EQUATIONS
-# ============================================================
-
-def hs_fetch(U_kts, F_km):
-
-    U = U_kts * KNOT_TO_MS
-    F = F_km * 1000.0
-
-    F_hat = g * F / U**2
-
-    return (
-        U**2 / g
-        * 0.283
-        * np.tanh(0.0125 * F_hat**0.42)
-    )
-
-
-def ts_fetch(U_kts, F_km):
-
-    U = U_kts * KNOT_TO_MS
-    F = F_km * 1000.0
-
-    F_hat = g * F / U**2
-
-    return (
-        U / g
-        * 7.54
-        * np.tanh(0.077 * F_hat**0.25)
-    )
-
-
-# ============================================================
-# 2. BRETSCHNEIDER MINIMUM DURATION
-# ============================================================
-
-def d_min_hours(U_kts, F_km):
-
-    U = U_kts * KNOT_TO_MS
-    F = F_km * 1000.0
-
-    X = np.log(g * F / U**2)
-
-    exponent = (
-        np.sqrt(
-            0.0161 * X**2
-            - 0.3692 * X
-            + 2.2024
-        )
-        + 0.8798 * X
-    )
-
-    return (
-        0.00183 * U / g
-        * np.exp(exponent)
-    )
-
-
-# ============================================================
-# 3. INVERSE BRETSCHNEIDER DURATION RELATIONSHIP
-# ============================================================
-
-def duration_fetch_hat(U_kts, t_hr):
-
-    U = U_kts * KNOT_TO_MS
-
-    t = np.asarray(t_hr, dtype=float)
-
-    tau = g * t * 3600.0 / U
-
-    result = np.zeros_like(t)
-
-    valid = tau > 0
-
-    if not np.any(valid):
-        return result
-
-    target = np.log(tau[valid] / 6.5882)
-
-    low = np.full_like(target, -100.0)
-    high = np.full_like(target, 100.0)
-
-    for _ in range(100):
-
-        mid = (low + high) / 2.0
-
-        exponent = (
-            np.sqrt(
-                0.0161 * mid**2
-                - 0.3692 * mid
-                + 2.2024
-            )
-            + 0.8798 * mid
-        )
-
-        below = exponent < target
-
-        low = np.where(below, mid, low)
-        high = np.where(below, high, mid)
-
-    result[valid] = np.exp((low + high) / 2.0)
-
-    return result
-
-
-# ============================================================
-# 4. DURATION-LIMITED WAVE HEIGHT
-# ============================================================
-
-def hs_duration(U_kts, t_hr):
-
-    U = U_kts * KNOT_TO_MS
-
-    F_hat = duration_fetch_hat(U_kts, t_hr)
-
-    hs = (
-        U**2 / g
-        * 0.283
-        * np.tanh(0.0125 * F_hat**0.42)
-    )
-
-    return np.where(F_hat == 0, 0.0, hs)
-
-
-# ============================================================
-# 5. DURATION-LIMITED WAVE PERIOD
-# ============================================================
-
-def ts_duration(U_kts, t_hr):
-
-    U = U_kts * KNOT_TO_MS
-
-    F_hat = duration_fetch_hat(U_kts, t_hr)
-
-    ts = (
-        U / g
-        * 7.54
-        * np.tanh(0.077 * F_hat**0.25)
-    )
-
-    return np.where(F_hat == 0, 0.0, ts)
-
-
-# ============================================================
-# 6. DEPTH-LIMITED SIGNIFICANT WAVE HEIGHT
-# ============================================================
-
-def hs_depth_limited(depth_m, gamma_br=0.55):
-    """
-    Approximate depth-limited significant wave height.
-
-    Hs_limit = gamma_br * water depth
-
-    gamma_br default 0.55 for irregular waves.
-    This is an empirical local breaking limit.
-    """
-
-    return gamma_br * depth_m
-
-
-# ============================================================
-# 7. STREAMLIT INTERFACE
-# ============================================================
-
-st.title("🌊 SMB Wave Generation Calculator")
-
-st.subheader(
-    "Wave Height, Wave Period and Depth-Limited Breaking"
-)
-
-st.markdown(
-    """
-    Calculate wave growth using the
-    **Sverdrup-Munk-Bretschneider method**,
-    including an empirical depth-limited breaking criterion.
-    """
+st.write(
+    "Calculate significant wave height and wave period "
+    "using the SMB fetch-limited, duration-limited and "
+    "depth-limited methods."
 )
 
 st.info(
-    "Wind speed is referenced to 10 m above mean sea level. "
-    "The SMB equations assume uniform, constant wind conditions."
+    "The significant breaker index is fixed at 0.55."
 )
 
 
-# ============================================================
-# 8. INPUT PARAMETERS
-# ============================================================
+# --------------------------------------------------
+# USER INPUTS
+# --------------------------------------------------
 
-st.header("1. Environmental inputs")
+st.sidebar.header("Input parameters")
 
-col1, col2 = st.columns(2)
-
-with col1:
-
-    U_kts = st.number_input(
-        "Wind speed at 10 m (knots)",
-        min_value=0.1,
-        max_value=100.0,
-        value=20.0,
-        step=1.0
-    )
-
-with col2:
-
-    F_unit = st.selectbox(
-        "Fetch unit",
-        ["km", "NM"]
-    )
-
-if F_unit == "km":
-
-    F_val = st.number_input(
-        "Effective fetch (km)",
-        min_value=0.1,
-        max_value=5000.0,
-        value=50.0
-    )
-
-    F_km = F_val
-
-else:
-
-    F_val = st.number_input(
-        "Effective fetch (NM)",
-        min_value=0.05,
-        max_value=2700.0,
-        value=27.0
-    )
-
-    F_km = F_val * NM_TO_KM
-
-
-# ------------------------------------------------------------
-# DEPTH INPUTS
-# ------------------------------------------------------------
-
-st.subheader("Water depth and wave breaking")
-
-depth_m = st.number_input(
-    "Water depth at the breaking location (m)",
+U = st.sidebar.number_input(
+    "Wind speed (m/s)",
     min_value=0.1,
     max_value=100.0,
+    value=10.0,
+    step=0.5
+)
+
+fetch_km = st.sidebar.number_input(
+    "Fetch length (km)",
+    min_value=0.01,
+    max_value=10000.0,
+    value=10.0,
+    step=1.0
+)
+
+duration_hours = st.sidebar.number_input(
+    "Wind duration (hours)",
+    min_value=0.01,
+    max_value=1000.0,
+    value=6.0,
+    step=0.5
+)
+
+depth_m = st.sidebar.number_input(
+    "Water depth at breaking location (m)",
+    min_value=0.1,
+    max_value=1000.0,
     value=5.0,
     step=0.5
 )
 
-gamma_br = st.slider(
-    "Significant-wave breaker index (gamma)",
-    min_value=0.40,
-    max_value=0.80,
-    value=0.55,
-    step=0.01,
-    help=(
-        "Typical significant-wave values are approximately "
-        "0.5–0.6. The appropriate value depends on wave "
-        "period and seabed slope."
+fetch_m = fetch_km * 1000.0
+
+
+# --------------------------------------------------
+# FETCH-LIMITED RESULTS
+# --------------------------------------------------
+
+hs_f = hs_fetch(U, fetch_m)
+ts_f = ts_fetch(U, fetch_m)
+
+
+# --------------------------------------------------
+# DURATION-LIMITED RESULTS
+# --------------------------------------------------
+
+dimensionless_fetch_duration = (
+    equivalent_fetch_from_duration(
+        U, duration_hours
     )
 )
 
-T_MAX = st.slider(
-    "Maximum calculation duration (hours)",
-    min_value=1,
-    max_value=12,
-    value=4
+fetch_duration_m = (
+    dimensionless_fetch_duration
+    * U**2 / G
 )
 
+hs_d = hs_fetch(U, fetch_duration_m)
+ts_d = ts_fetch(U, fetch_duration_m)
 
-# ============================================================
-# 9. CALCULATIONS
-# ============================================================
 
-t_hr = np.linspace(0.0, float(T_MAX), 1000)
+# --------------------------------------------------
+# DEPTH-LIMITED RESULTS
+# --------------------------------------------------
 
-# Fetch-limited conditions
+hs_b = hs_depth_limited(depth_m)
 
-hs_f = hs_fetch(U_kts, F_km)
-ts_f = ts_fetch(U_kts, F_km)
 
-# Duration-limited conditions
+# --------------------------------------------------
+# FINAL SIGNIFICANT WAVE HEIGHT
+# --------------------------------------------------
 
-hs_d = hs_duration(U_kts, t_hr)
-ts_d = ts_duration(U_kts, t_hr)
+hs = min(hs_f, hs_d, hs_b)
 
-# Depth-limited significant wave height
 
-hs_b = hs_depth_limited(depth_m, gamma_br)
+# --------------------------------------------------
+# FINAL SIGNIFICANT WAVE PERIOD
+# --------------------------------------------------
 
-# Combined wave height
+# Period is limited by fetch and duration.
+# No shallow-water period transformation is applied.
 
-hs_fd = np.minimum(hs_d, hs_f)
+ts = min(ts_f, ts_d)
 
-hs = np.minimum(hs_fd, hs_b)
 
-# Wave period: SMB duration/fetch estimate.
-# No depth-dependent period transformation is included.
+# --------------------------------------------------
+# DETERMINE LIMITING CONDITION
+# --------------------------------------------------
 
-ts = np.minimum(ts_d, ts_f)
-
-# Bretschneider minimum duration
-
-Dmin = d_min_hours(U_kts, F_km)
-
-# Limiting mechanism at the end of the calculation
-
-if hs_b <= hs_f and hs_b <= hs_d[-1]:
+if hs_b <= hs_f and hs_b <= hs_d:
     limiting_condition = "Depth-limited"
-elif hs_f <= hs_d[-1]:
-    limiting_condition = "Fetch-limited"
-else:
+elif hs_d <= hs_f:
     limiting_condition = "Duration-limited"
+else:
+    limiting_condition = "Fetch-limited"
 
 
-# ============================================================
-# 10. MAIN RESULTS
-# ============================================================
+# --------------------------------------------------
+# RESULTS
+# --------------------------------------------------
 
-st.divider()
+st.header("Calculation results")
 
-st.header("2. Wave generation results")
+col1, col2, col3 = st.columns(3)
 
-c1, c2, c3, c4 = st.columns(4)
+with col1:
+    st.metric(
+        "Significant wave height",
+        f"{hs:.2f} m"
+    )
 
-c1.metric(
-    "Fetch-limited Hs",
-    f"{hs_f:.3f} m"
-)
+with col2:
+    st.metric(
+        "Significant wave period",
+        f"{ts:.2f} s"
+    )
 
-c2.metric(
-    "Depth-limited Hs",
-    f"{hs_b:.3f} m"
-)
+with col3:
+    st.metric(
+        "Limiting condition",
+        limiting_condition
+    )
 
-c3.metric(
-    "Fetch-limited Ts",
-    f"{ts_f:.2f} s"
-)
 
-c4.metric(
-    "Minimum duration",
-    f"{Dmin:.2f} hr"
-)
+st.subheader("Wave height limits")
 
-st.metric(
-    "Combined Hs at end of calculation",
-    f"{hs[-1]:.3f} m",
-    help="Minimum of duration, fetch and depth limits."
+results = {
+    "Calculation": [
+        "Fetch-limited wave height",
+        "Duration-limited wave height",
+        "Depth-limited wave height",
+        "Final significant wave height"
+    ],
+    "Significant wave height (m)": [
+        round(hs_f, 3),
+        round(hs_d, 3),
+        round(hs_b, 3),
+        round(hs, 3)
+    ]
+}
+
+st.table(results)
+
+
+st.subheader("Wave period limits")
+
+period_results = {
+    "Calculation": [
+        "Fetch-limited wave period",
+        "Duration-limited wave period",
+        "Final significant wave period"
+    ],
+    "Wave period (s)": [
+        round(ts_f, 3),
+        round(ts_d, 3),
+        round(ts, 3)
+    ]
+}
+
+st.table(period_results)
+
+
+# --------------------------------------------------
+# DISPLAY BREAKER INDEX
+# --------------------------------------------------
+
+st.subheader("Depth limitation")
+
+st.write(
+    f"Fixed significant breaker index: "
+    f"**{GAMMA_BR:.2f}**"
 )
 
 st.write(
-    f"**Limiting condition at {T_MAX} hours:** "
-    f"{limiting_condition}"
+    f"Water depth at breaking location: "
+    f"**{depth_m:.2f} m**"
 )
 
-if hs_b < hs_f:
-
-    st.warning(
-        "Depth limitation is below the fetch-limited wave "
-        "height. Depth-induced breaking may therefore "
-        "limit the achievable significant wave height."
-    )
-
-else:
-
-    st.info(
-        "The depth-limited wave height is above the "
-        "fetch-limited wave height. Fetch or duration "
-        "currently controls the calculated wave height."
-    )
-
-if Dmin > T_MAX:
-
-    st.warning(
-        f"The sea remains duration-limited at the end "
-        f"of the {T_MAX}-hour calculation period."
-    )
+st.write(
+    f"Depth-limited significant wave height: "
+    f"**{GAMMA_BR:.2f} × {depth_m:.2f} "
+    f"= {hs_b:.2f} m**"
+)
 
 
-# ============================================================
-# 11. SIGNIFICANT WAVE HEIGHT CHART
-# ============================================================
+# --------------------------------------------------
+# FETCH RANGE FOR CHARTS
+# --------------------------------------------------
 
-st.divider()
+max_fetch = max(
+    fetch_m * 1.5,
+    fetch_duration_m * 1.5,
+    100.0
+)
 
-st.header("3. Significant wave height development")
+fetch_values = np.linspace(
+    1.0,
+    max_fetch,
+    250
+)
 
-fig1, ax1 = plt.subplots(figsize=(11, 6))
+
+# --------------------------------------------------
+# WAVE HEIGHT CHART
+# --------------------------------------------------
+
+hs_fetch_curve = np.array([
+    hs_fetch(U, F)
+    for F in fetch_values
+])
+
+hs_duration_curve = np.minimum(
+    hs_fetch_curve,
+    hs_d
+)
+
+hs_final_curve = np.minimum(
+    hs_duration_curve,
+    hs_b
+)
+
+fig1, ax1 = plt.subplots(figsize=(10, 5))
 
 ax1.plot(
-    t_hr,
-    hs,
-    color="tab:blue",
-    linewidth=3,
-    label="Combined significant wave height"
+    fetch_values / 1000,
+    hs_fetch_curve,
+    label="Fetch-limited",
+    linewidth=2
 )
 
 ax1.plot(
-    t_hr,
-    hs_fd,
-    color="tab:gray",
-    linestyle=":",
-    linewidth=1.8,
-    label="SMB duration/fetch wave height"
+    fetch_values / 1000,
+    hs_duration_curve,
+    label="Fetch and duration-limited",
+    linewidth=2
 )
 
-ax1.axhline(
-    hs_f,
-    color="tab:green",
-    linestyle="--",
-    linewidth=2,
-    label=f"Fetch limit = {hs_f:.2f} m"
+ax1.plot(
+    fetch_values / 1000,
+    hs_final_curve,
+    label="Including depth limitation",
+    linewidth=2
 )
 
 ax1.axhline(
     hs_b,
-    color="tab:red",
-    linestyle="-.",
-    linewidth=2,
-    label=f"Depth limit = {hs_b:.2f} m"
+    linestyle="--",
+    label="Depth limit (breaker index 0.55)"
 )
 
-if Dmin < T_MAX:
-
-    ax1.axvline(
-        Dmin,
-        color="orange",
-        linestyle="--",
-        linewidth=1.5,
-        label=f"Minimum duration = {Dmin:.2f} hr"
-    )
-
-ax1.set_title(
-    f"SMB Wave Height with Depth Limitation\n"
-    f"Wind = {U_kts:.1f} kt | "
-    f"Fetch = {F_val:.1f} {F_unit} | "
-    f"Depth = {depth_m:.1f} m"
+ax1.axvline(
+    fetch_km,
+    linestyle=":",
+    label="Selected fetch"
 )
 
-ax1.set_xlabel("Wind duration (hours)")
-ax1.set_ylabel("Significant wave height Hs (m)")
-
-ax1.set_xlim(0, T_MAX)
-
-ax1.set_ylim(
-    0,
-    max(hs_f, hs_b, hs[-1]) * 1.3 + 0.1
+ax1.scatter(
+    [fetch_km],
+    [hs],
+    zorder=5
 )
 
-ax1.grid(True, alpha=0.3)
-ax1.legend(loc="lower right")
+ax1.set_xlabel("Fetch (km)")
+ax1.set_ylabel("Significant wave height (m)")
+ax1.set_title("Significant Wave Height versus Fetch")
 
-fig1.tight_layout()
+ax1.grid(True)
+ax1.legend()
 
 st.pyplot(fig1)
 plt.close(fig1)
 
 
-# ============================================================
-# 12. SIGNIFICANT WAVE PERIOD CHART
-# ============================================================
+# --------------------------------------------------
+# WAVE PERIOD CHART
+# --------------------------------------------------
 
-st.header("4. Significant wave period development")
+ts_fetch_curve = np.array([
+    ts_fetch(U, F)
+    for F in fetch_values
+])
 
-fig2, ax2 = plt.subplots(figsize=(11, 5))
+ts_final_curve = np.minimum(
+    ts_fetch_curve,
+    ts_d
+)
+
+fig2, ax2 = plt.subplots(figsize=(10, 5))
 
 ax2.plot(
-    t_hr,
-    ts,
-    color="tab:purple",
-    linewidth=2.8,
-    label="SMB significant wave period"
+    fetch_values / 1000,
+    ts_fetch_curve,
+    label="Fetch-limited period",
+    linewidth=2
 )
 
-ax2.axhline(
-    ts_f,
-    color="tab:green",
-    linestyle="--",
-    linewidth=2,
-    label=f"Fetch-limited Ts = {ts_f:.2f} s"
+ax2.plot(
+    fetch_values / 1000,
+    ts_final_curve,
+    label="Fetch and duration-limited period",
+    linewidth=2
 )
 
-if Dmin < T_MAX:
+ax2.axvline(
+    fetch_km,
+    linestyle=":",
+    label="Selected fetch"
+)
 
-    ax2.axvline(
-        Dmin,
-        color="orange",
-        linestyle="--",
-        linewidth=1.5,
-        label=f"Dmin = {Dmin:.2f} hr"
-    )
+ax2.scatter(
+    [fetch_km],
+    [ts],
+    zorder=5
+)
 
-ax2.set_title("Significant Wave Period versus Wind Duration")
+ax2.set_xlabel("Fetch (km)")
+ax2.set_ylabel("Significant wave period (s)")
+ax2.set_title("Significant Wave Period versus Fetch")
 
-ax2.set_xlabel("Wind duration (hours)")
-ax2.set_ylabel("Significant wave period Ts (seconds)")
-
-ax2.set_xlim(0, T_MAX)
-ax2.set_ylim(0, max(ts_f * 1.3, 0.5))
-
-ax2.grid(True, alpha=0.3)
+ax2.grid(True)
 ax2.legend()
-
-fig2.tight_layout()
 
 st.pyplot(fig2)
 plt.close(fig2)
 
 
-# ============================================================
-# 13. NUMERICAL RESULTS TABLE
-# ============================================================
+# --------------------------------------------------
+# CSV DOWNLOAD
+# --------------------------------------------------
 
-st.divider()
+csv_buffer = io.StringIO()
 
-st.header("5. Numerical wave conditions")
+writer = csv.writer(csv_buffer)
 
-times = np.arange(
-    0.5,
-    T_MAX + 0.01,
-    0.5
-)
+writer.writerow([
+    "Parameter",
+    "Value",
+    "Unit"
+])
 
-results = []
+writer.writerow(["Wind speed", U, "m/s"])
+writer.writerow(["Fetch", fetch_km, "km"])
+writer.writerow(["Wind duration", duration_hours, "hours"])
+writer.writerow(["Breaking depth", depth_m, "m"])
+writer.writerow(["Significant breaker index", GAMMA_BR, "-"])
 
-for t in times:
+writer.writerow(["Fetch-limited Hs", hs_f, "m"])
+writer.writerow(["Duration-limited Hs", hs_d, "m"])
+writer.writerow(["Depth-limited Hs", hs_b, "m"])
+writer.writerow(["Final significant Hs", hs, "m"])
 
-    h_duration = float(
-        np.interp(t, t_hr, hs_d)
-    )
+writer.writerow(["Fetch-limited Ts", ts_f, "s"])
+writer.writerow(["Duration-limited Ts", ts_d, "s"])
+writer.writerow(["Final significant Ts", ts, "s"])
 
-    h_combined = float(
-        np.interp(t, t_hr, hs)
-    )
-
-    period = float(
-        np.interp(t, t_hr, ts)
-    )
-
-    results.append({
-        "Time (hr)": round(t, 2),
-        "Hs duration/fetch (m)": round(
-            min(h_duration, hs_f), 3
-        ),
-        "Hs depth limit (m)": round(hs_b, 3),
-        "Combined Hs (m)": round(h_combined, 3),
-        "Ts (s)": round(period, 3)
-    })
-
-st.dataframe(
-    results,
-    use_container_width=True,
-    hide_index=True
-)
-
-
-# ============================================================
-# 14. CSV DOWNLOAD
-# ============================================================
-
-output = io.StringIO()
-
-writer = csv.DictWriter(
-    output,
-    fieldnames=list(results[0].keys())
-)
-
-writer.writeheader()
-writer.writerows(results)
+writer.writerow([
+    "Limiting condition",
+    limiting_condition,
+    ""
+])
 
 st.download_button(
-    label="Download wave results (CSV)",
-    data=output.getvalue(),
-    file_name="SMB_depth_limited_wave_results.csv",
+    label="Download results as CSV",
+    data=csv_buffer.getvalue(),
+    file_name="smb_wave_results.csv",
     mime="text/csv"
 )
 
 
-# ============================================================
-# 15. CALCULATION DETAILS
-# ============================================================
+# --------------------------------------------------
+# NOTES AND ASSUMPTIONS
+# --------------------------------------------------
 
-st.divider()
+with st.expander("Calculation method and assumptions"):
 
-with st.expander("Calculation details and assumptions"):
+    st.markdown("""
+    **Fetch-limited significant wave height**
 
-    st.markdown(
-        f"""
-        ### Environmental inputs
+    \\[
+    H_s = 0.283\\frac{U^2}{g}
+    \\tanh\\left[0.0125
+    \\left(\\frac{gF}{U^2}\\right)^{0.42}\\right]
+    \\]
 
-        - Wind speed: {U_kts:.2f} knots
-        - Wind speed: {U_kts * KNOT_TO_MS:.3f} m/s
-        - Fetch: {F_km:.2f} km
-        - Water depth: {depth_m:.2f} m
-        - Breaker index: {gamma_br:.2f}
+    **Fetch-limited significant wave period**
 
-        ### Wave parameters
+    \\[
+    T_s = 7.54\\frac{U}{g}
+    \\tanh\\left[0.077
+    \\left(\\frac{gF}{U^2}\\right)^{0.25}\\right]
+    \\]
 
-        - Fetch-limited Hs: {hs_f:.3f} m
-        - Fetch-limited Ts: {ts_f:.3f} s
-        - Depth-limited Hs: {hs_b:.3f} m
-        - Bretschneider Dmin: {Dmin:.3f} hours
-        - Combined Hs at end: {hs[-1]:.3f} m
+    **Duration limitation**
 
-        ### Depth limitation
+    The SMB minimum-duration equation is inverted numerically
+    to calculate an equivalent fetch for the entered wind duration.
 
-        Hs_depth = gamma_br × depth
+    **Depth limitation**
 
-        ### Combined wave height
+    \\[
+    H_{s,b}=0.55h_b
+    \\]
 
-        Hs = min(Hs_duration, Hs_fetch, Hs_depth)
+    The significant breaker index is fixed at 0.55.
 
-        ### Model limitations
+    **Final wave height**
 
-        - Deep-water SMB wave generation equations.
-        - No shoaling transformation.
-        - No refraction.
-        - No bottom-friction dissipation.
-        - No wave-current interaction.
-        - No pre-existing swell.
-        - No detailed surf-zone modelling.
-        - Wave period is not depth-transformed.
-        """
-    )
+    \\[
+    H_s=\\min(H_{s,f},H_{s,d},H_{s,b})
+    \\]
 
-st.caption(
-    "SMB / Bretschneider wave-generation model with "
-    "empirical depth-limited significant wave height."
-)
+    **Important assumptions**
+
+    - Wind speed is entered in m/s.
+    - Fetch is entered in km.
+    - Wind duration is entered in hours.
+    - Water depth is entered in metres.
+    - Water depth is the depth at the breaking location.
+    - The depth cap is an empirical approximation for irregular waves.
+    - The model does not calculate the breaking location from an offshore
+      wave condition or seabed profile.
+    - Wave period is not transformed for shallow-water effects.
+    """)
