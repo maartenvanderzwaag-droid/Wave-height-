@@ -327,6 +327,117 @@ with col4:
 
 
 # --------------------------------------------------
+# METHODOLOGY INFORMATION BUTTON
+# --------------------------------------------------
+
+if "show_methodology" not in st.session_state:
+    st.session_state.show_methodology = False
+
+if st.button("ℹ️ Methodology & assumptions"):
+
+    st.session_state.show_methodology = (
+        not st.session_state.show_methodology
+    )
+
+if st.session_state.show_methodology:
+
+    with st.container(border=True):
+
+        st.subheader("Calculation methodology")
+
+        st.markdown("""
+        The calculator uses the **Sverdrup–Munk–Bretschneider
+        (SMB) method** to estimate significant wave height (Hs)
+        and significant wave period (Ts).
+
+        Three limitations are considered:
+
+        1. **Fetch limitation:** wave growth restricted by the
+           available distance over which the wind blows.
+
+        2. **Duration limitation:** wave growth restricted by
+           the time for which the wind blows.
+
+        3. **Depth limitation:** wave height restricted by the
+           water depth at the specified breaking location.
+
+        ### Fetch-limited wave height
+
+        \\[
+        H_{s,f}=\\frac{U^2}{g}\\,0.283
+        \\tanh\\left[0.0125\\left(\\frac{gF}{U^2}\\right)^{0.42}\\right]
+        \\]
+
+        ### Fetch-limited wave period
+
+        \\[
+        T_{s,f}=\\frac{U}{g}\\,7.54
+        \\tanh\\left[0.077\\left(\\frac{gF}{U^2}\\right)^{0.25}\\right]
+        \\]
+
+        ### Duration limitation
+
+        The SMB minimum-duration relationship is inverted
+        numerically to determine the equivalent fetch
+        corresponding to the entered wind duration.
+
+        This equivalent fetch is used to calculate the
+        duration-limited Hs and Ts.
+
+        ### Depth limitation
+
+        A fixed significant breaker index of 0.55 is used:
+
+        \\[
+        H_{s,b}=0.55h
+        \\]
+
+        ### Final significant wave height
+
+        The final result is the lowest of the three limits:
+
+        \\[
+        \\boxed{H_s=\\min(H_{s,f},H_{s,d},H_{s,b})}
+        \\]
+
+        ### Final significant wave period
+
+        \\[
+        \\boxed{T_s=\\min(T_{s,f},T_{s,d})}
+        \\]
+
+        ---
+
+        ### Key assumptions
+
+        - Wind speed and direction are constant.
+        - Fetch is represented by an effective straight-line distance.
+        - Wind blows continuously over the specified duration.
+        - The breaker index is fixed at 0.55.
+        - Water depth is represented by the entered breaking depth.
+        - No additional shoaling, refraction or diffraction
+          calculations are included.
+        - Wave period is not separately transformed for
+          shallow-water effects.
+
+        ### Engineering limitations
+
+        This is a preliminary wave estimation tool, not a
+        complete coastal wave-transformation model.
+
+        For detailed engineering design, consider seabed slope,
+        bathymetry, wave transformation, breaking behaviour,
+        wind variability and applicable coastal engineering
+        guidance.
+        """)
+
+        st.caption(
+            "All internal calculations use SI units: metres, "
+            "seconds and metres per second."
+        )
+
+
+# --------------------------------------------------
 # CALCULATIONS
 # --------------------------------------------------
 
