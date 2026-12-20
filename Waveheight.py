@@ -241,8 +241,8 @@ with col1:
         wind_value = st.number_input(
             "Wind speed (knots)",
             min_value=0.0,
-            value=19.4,
-            step=0.5
+            value=10,
+            step=1
         )
 
         U = wind_value * KNOT_TO_MS
@@ -287,8 +287,8 @@ with col2:
         fetch_value = st.number_input(
             "Fetch (nautical miles)",
             min_value=0.0,
-            value=5.4,
-            step=0.1
+            value=10,
+            step=1
         )
 
         fetch_m = fetch_value * NM_TO_M
@@ -299,7 +299,7 @@ with col2:
             "Fetch (km)",
             min_value=0.0,
             value=10.0,
-            step=0.5
+            step=1
         )
 
         fetch_m = fetch_value * KM_TO_M
@@ -312,8 +312,8 @@ with col3:
     duration_hours = st.number_input(
         "Wind duration (hours)",
         min_value=0.01,
-        value=6.0,
-        step=0.5
+        value=4.0,
+        step=1
     )
 
 with col4:
@@ -321,8 +321,8 @@ with col4:
     depth_m = st.number_input(
         "Water depth at breaking location (m)",
         min_value=0.01,
-        value=5.0,
-        step=0.1
+        value=3.0,
+        step=0.5
     )
 
 
