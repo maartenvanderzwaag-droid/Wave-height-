@@ -38,7 +38,8 @@ BEAUFORT_MS = {
 # --------------------------------------------------
 
 def hs_fetch(U, F):
-    """Fetch-limited significant wave height, metres."""
+    """Fetch-limited significant wave height in metres."""
+
     if U <= 0 or F <= 0:
         return 0.0
 
@@ -52,7 +53,8 @@ def hs_fetch(U, F):
 
 
 def ts_fetch(U, F):
-    """Fetch-limited significant wave period, seconds."""
+    """Fetch-limited significant wave period in seconds."""
+
     if U <= 0 or F <= 0:
         return 0.0
 
@@ -71,7 +73,7 @@ def ts_fetch(U, F):
 
 def minimum_duration_hours(U, log_X):
     """
-    Minimum duration in hours for dimensionless fetch X.
+    Minimum duration in hours for dimensionless fetch.
 
     log_X = ln(gF/U²)
     """
@@ -105,24 +107,26 @@ def minimum_duration_hours(U, log_X):
 
 def equivalent_fetch_from_duration(U, duration_hours):
     """
-    Invert the SMB duration relationship to obtain
-    the equivalent dimensionless fetch.
+    Invert the SMB duration relationship to calculate
+    equivalent dimensionless fetch.
     """
 
     if U <= 0 or duration_hours <= 0:
         return 0.0
 
-    target = duration_hours
-
     low = -50.0
     high = 50.0
 
     for _ in range(200):
+
         mid = (low + high) / 2.0
 
-        duration_at_mid = minimum_duration_hours(U, mid)
+        duration_at_mid = minimum_duration_hours(
+            U,
+            mid
+        )
 
-        if duration_at_mid < target:
+        if duration_at_mid < duration_hours:
             low = mid
         else:
             high = mid
@@ -134,8 +138,8 @@ def equivalent_fetch_from_duration(U, duration_hours):
 
 def duration_limited_values(U, duration_hours):
     """
-    Calculate duration-limited equivalent fetch,
-    significant wave height and significant period.
+    Calculate equivalent fetch, duration-limited Hs
+    and duration-limited Ts.
     """
 
     if U <= 0 or duration_hours <= 0:
@@ -162,26 +166,37 @@ def duration_limited_values(U, duration_hours):
 
 def hs_depth_limited(depth_m):
     """Depth-limited significant wave height."""
+
     return GAMMA_BR * max(depth_m, 0.0)
 
 
 # --------------------------------------------------
-# FINAL WAVE HEIGHT AT A GIVEN FETCH
+# FINAL WAVE HEIGHT
 # --------------------------------------------------
 
-def hs_final_at_fetch(U, F, hs_duration, hs_depth):
+def hs_final_at_duration(
+    U,
+    fetch_m,
+    duration_hours,
+    depth_m
+):
     """
-    Final significant wave height is limited by
-    fetch, duration and breaking depth.
+    Final Hs is the lowest of:
+    - fetch-limited Hs
+    - duration-limited Hs
+    - depth-limited Hs
     """
 
-    fetch_value = hs_fetch(U, F)
+    hs_f = hs_fetch(U, fetch_m)
 
-    return min(
-        fetch_value,
-        hs_duration,
-        hs_depth
+    _, hs_d, _ = duration_limited_values(
+        U,
+        duration_hours
     )
+
+    hs_b = hs_depth_limited(depth_m)
+
+    return min(hs_f, hs_d, hs_b)
 
 
 # --------------------------------------------------
@@ -197,8 +212,8 @@ st.set_page_config(
 st.title("SMB Wave Height Calculator")
 
 st.write(
-    "Calculate fetch-limited, duration-limited and "
-    "depth-limited significant wave conditions."
+    "Calculate fetch-limited, duration-limited "
+    "and depth-limited significant wave conditions."
 )
 
 st.caption(
@@ -223,6 +238,7 @@ with col1:
     )
 
     if wind_unit == "knots":
+
         wind_value = st.number_input(
             "Wind speed (knots)",
             min_value=0.0,
@@ -233,6 +249,7 @@ with col1:
         U = wind_value * KNOT_TO_MS
 
     elif wind_unit == "Beaufort":
+
         beaufort_value = st.selectbox(
             "Beaufort force",
             list(range(13)),
@@ -247,6 +264,7 @@ with col1:
         )
 
     else:
+
         wind_value = st.number_input(
             "Wind speed (m/s)",
             min_value=0.0,
@@ -255,6 +273,7 @@ with col1:
         )
 
         U = wind_value
+
 
 with col2:
 
@@ -265,6 +284,7 @@ with col2:
     )
 
     if fetch_unit == "nautical miles":
+
         fetch_value = st.number_input(
             "Fetch (nautical miles)",
             min_value=0.0,
@@ -275,6 +295,7 @@ with col2:
         fetch_m = fetch_value * NM_TO_M
 
     else:
+
         fetch_value = st.number_input(
             "Fetch (km)",
             min_value=0.0,
@@ -284,9 +305,11 @@ with col2:
 
         fetch_m = fetch_value * KM_TO_M
 
+
 col3, col4 = st.columns(2)
 
 with col3:
+
     duration_hours = st.number_input(
         "Wind duration (hours)",
         min_value=0.01,
@@ -295,12 +318,14 @@ with col3:
     )
 
 with col4:
+
     depth_m = st.number_input(
         "Water depth at breaking location (m)",
         min_value=0.01,
         value=5.0,
         step=0.1
     )
+
 
 # --------------------------------------------------
 # CALCULATIONS
@@ -314,33 +339,35 @@ if U <= 0 or fetch_m <= 0:
 
 else:
 
-    # Fetch-limited conditions at selected fetch
+    # Fetch-limited conditions
     hs_f = hs_fetch(U, fetch_m)
     ts_f = ts_fetch(U, fetch_m)
 
-    # Duration-limited conditions
+    # Duration-limited conditions at selected duration
     fetch_duration_m, hs_d, ts_d = duration_limited_values(
         U,
         duration_hours
     )
 
-    # Depth-limited wave height
+    # Depth-limited height
     hs_b = hs_depth_limited(depth_m)
 
     # Final significant wave height
     hs = min(hs_f, hs_d, hs_b)
 
-    # Final period is limited by fetch and duration.
-    # The depth cap is applied to height, not period.
+    # Final significant wave period
     ts = min(ts_f, ts_d)
 
-    # Identify the controlling height limitation
+    # Identify controlling limitation
     if hs_b <= hs_f and hs_b <= hs_d:
         limiting_condition = "Depth limited"
+
     elif hs_d <= hs_f:
         limiting_condition = "Duration limited"
+
     else:
         limiting_condition = "Fetch limited"
+
 
     # --------------------------------------------------
     # RESULTS
@@ -374,11 +401,12 @@ else:
             "Depth limited",
             "Final significant wave height"
         ],
+
         "Significant wave height (m)": [
-            hs_f,
-            hs_d,
-            hs_b,
-            hs
+            round(hs_f, 3),
+            round(hs_d, 3),
+            round(hs_b, 3),
+            round(hs, 3)
         ]
     }
 
@@ -403,123 +431,127 @@ else:
         f"**{fetch_duration_m / 1000:.2f} km**"
     )
 
+
     # --------------------------------------------------
-    # CHART
+    # CHART: SIGNIFICANT WAVE HEIGHT VS DURATION
     # --------------------------------------------------
 
-    st.header("Significant wave height versus fetch")
+    st.header("Significant wave height versus wind duration")
 
-    # Plot fetch range up to at least twice the selected fetch.
-    max_fetch = max(
-        fetch_m * 2.0,
-        fetch_duration_m * 1.5,
-        1000.0
+    # Chart duration range
+    max_duration = max(
+        duration_hours * 2.0,
+        24.0
     )
 
-    fetch_range = np.linspace(
-        max_fetch / 500.0,
-        max_fetch,
-        500
+    duration_range = np.linspace(
+        0.05,
+        max_duration,
+        400
     )
 
-    # Fetch-only theoretical wave height
-    hs_fetch_curve = np.array([
-        hs_fetch(U, F)
-        for F in fetch_range
+    # Calculate duration-limited Hs for every
+    # duration value on the chart.
+    hs_duration_curve = np.array([
+        duration_limited_values(U, t)[1]
+        for t in duration_range
     ])
 
-    # Duration and depth are fixed caps for the selected
-    # wind duration and breaking depth.
-    hs_duration_line = np.full(
-        len(fetch_range),
-        hs_d
+    # Fetch limit is constant for the selected fetch
+    hs_fetch_line = np.full(
+        len(duration_range),
+        hs_f
     )
 
+    # Depth limit is constant for the selected depth
     hs_depth_line = np.full(
-        len(fetch_range),
+        len(duration_range),
         hs_b
     )
 
-    # Final curve: the lowest of all three limits
+    # Final constrained Hs at every duration
     hs_final_curve = np.minimum(
-        hs_fetch_curve,
+        hs_duration_curve,
         np.minimum(
-            hs_duration_line,
+            hs_fetch_line,
             hs_depth_line
         )
     )
 
-    # Final result at the selected fetch, calculated
-    # using the same function as the headline result.
-    selected_hs = hs_final_at_fetch(
+    # Calculate selected-duration marker
+    selected_hs = hs_final_at_duration(
         U,
         fetch_m,
-        hs_d,
-        hs_b
+        duration_hours,
+        depth_m
     )
 
-    # Check that chart marker and headline result agree
+    # Ensure chart marker matches headline result
     assert abs(selected_hs - hs) < 1e-9
 
+    # Create chart
     fig, ax = plt.subplots(figsize=(10, 5))
 
     ax.plot(
-        fetch_range / 1000.0,
-        hs_fetch_curve,
+        duration_range,
+        hs_duration_curve,
         linestyle="--",
         linewidth=1.5,
-        label="Fetch-only potential"
+        label="Duration-only potential"
     )
 
     ax.plot(
-        fetch_range / 1000.0,
-        hs_duration_line,
+        duration_range,
+        hs_fetch_line,
         linestyle=":",
-        linewidth=1.5,
-        label="Duration limit"
+        linewidth=1.8,
+        label="Fetch limit"
     )
 
     ax.plot(
-        fetch_range / 1000.0,
+        duration_range,
         hs_depth_line,
-        linestyle=":",
-        linewidth=1.5,
+        linestyle="-.",
+        linewidth=1.8,
         label="Depth limit"
     )
 
     ax.plot(
-        fetch_range / 1000.0,
+        duration_range,
         hs_final_curve,
         linewidth=3,
         label="Final constrained Hs"
     )
 
-    # Selected fetch marker
+    # Selected duration marker
     ax.scatter(
-        fetch_m / 1000.0,
+        duration_hours,
         selected_hs,
-        s=75,
+        s=85,
         zorder=5,
-        label="Selected fetch: final Hs"
+        label="Selected duration: final Hs"
     )
 
     ax.axvline(
-        fetch_m / 1000.0,
+        duration_hours,
         linestyle="--",
         linewidth=1,
         alpha=0.6
     )
 
-    ax.set_xlabel("Fetch (km)")
+    ax.set_xlabel("Wind duration (hours)")
     ax.set_ylabel("Significant wave height Hs (m)")
 
     ax.set_title(
-        "SMB Significant Wave Height — "
-        "Fetch, Duration and Depth Constraints"
+        "SMB Significant Wave Height "
+        "versus Wind Duration"
     )
+
+    ax.set_xlim(0, max_duration)
 
     ax.grid(True, alpha=0.3)
     ax.legend()
+
     fig.tight_layout()
 
     st.pyplot(fig)
@@ -527,11 +559,11 @@ else:
     plt.close(fig)
 
     st.caption(
-        "The dashed fetch-only curve is theoretical potential. "
-        "The thick final curve is constrained by fetch, duration "
-        "and breaking depth. The selected-fetch marker should "
-        "match the final Hs shown above."
+        "The final constrained curve is the lowest of the "
+        "duration-only, fetch and depth limits at each duration. "
+        "The selected-duration marker should match the headline Hs."
     )
+
 
     # --------------------------------------------------
     # CSV DOWNLOAD
@@ -540,26 +572,98 @@ else:
     st.header("Export results")
 
     csv_buffer = io.StringIO()
+
     writer = csv.writer(csv_buffer)
 
-    writer.writerow(["Parameter", "Value", "Unit"])
+    writer.writerow([
+        "Parameter",
+        "Value",
+        "Unit"
+    ])
 
-    writer.writerow(["Wind speed", wind_value, wind_unit])
-    writer.writerow(["Wind speed converted", U, "m/s"])
-    writer.writerow(["Fetch", fetch_value, fetch_unit])
-    writer.writerow(["Fetch converted", fetch_m, "m"])
-    writer.writerow(["Wind duration", duration_hours, "hours"])
-    writer.writerow(["Breaking depth", depth_m, "m"])
-    writer.writerow(["Breaker index", GAMMA_BR, "-"])
+    writer.writerow([
+        "Wind speed",
+        wind_value,
+        wind_unit
+    ])
 
-    writer.writerow(["Fetch-limited Hs", hs_f, "m"])
-    writer.writerow(["Duration-limited Hs", hs_d, "m"])
-    writer.writerow(["Depth-limited Hs", hs_b, "m"])
-    writer.writerow(["Final Hs", hs, "m"])
+    writer.writerow([
+        "Wind speed converted",
+        U,
+        "m/s"
+    ])
 
-    writer.writerow(["Fetch-limited Ts", ts_f, "s"])
-    writer.writerow(["Duration-limited Ts", ts_d, "s"])
-    writer.writerow(["Final Ts", ts, "s"])
+    writer.writerow([
+        "Fetch",
+        fetch_value,
+        fetch_unit
+    ])
+
+    writer.writerow([
+        "Fetch converted",
+        fetch_m,
+        "m"
+    ])
+
+    writer.writerow([
+        "Wind duration",
+        duration_hours,
+        "hours"
+    ])
+
+    writer.writerow([
+        "Breaking depth",
+        depth_m,
+        "m"
+    ])
+
+    writer.writerow([
+        "Breaker index",
+        GAMMA_BR,
+        "-"
+    ])
+
+    writer.writerow([
+        "Fetch-limited Hs",
+        hs_f,
+        "m"
+    ])
+
+    writer.writerow([
+        "Duration-limited Hs",
+        hs_d,
+        "m"
+    ])
+
+    writer.writerow([
+        "Depth-limited Hs",
+        hs_b,
+        "m"
+    ])
+
+    writer.writerow([
+        "Final Hs",
+        hs,
+        "m"
+    ])
+
+    writer.writerow([
+        "Fetch-limited Ts",
+        ts_f,
+        "s"
+    ])
+
+    writer.writerow([
+        "Duration-limited Ts",
+        ts_d,
+        "s"
+    ])
+
+    writer.writerow([
+        "Final Ts",
+        ts,
+        "s"
+    ])
 
     writer.writerow([
         "Equivalent duration fetch",
