@@ -118,7 +118,6 @@ def equivalent_fetch_from_duration(U, duration_hours):
     high = 50.0
 
     for _ in range(200):
-
         mid = (low + high) / 2.0
 
         duration_at_mid = minimum_duration_hours(
@@ -343,7 +342,7 @@ else:
     hs_f = hs_fetch(U, fetch_m)
     ts_f = ts_fetch(U, fetch_m)
 
-    # Duration-limited conditions at selected duration
+    # Duration-limited conditions
     fetch_duration_m, hs_d, ts_d = duration_limited_values(
         U,
         duration_hours
@@ -438,11 +437,8 @@ else:
 
     st.header("Significant wave height versus wind duration")
 
-    # Chart duration range
-    max_duration = max(
-        duration_hours * 2.0,
-        24.0
-    )
+    # X-axis ends exactly one hour after entered duration
+    max_duration = duration_hours + 1.0
 
     duration_range = np.linspace(
         0.05,
@@ -450,20 +446,19 @@ else:
         400
     )
 
-    # Calculate duration-limited Hs for every
-    # duration value on the chart.
+    # Duration-limited Hs for every duration
     hs_duration_curve = np.array([
         duration_limited_values(U, t)[1]
         for t in duration_range
     ])
 
-    # Fetch limit is constant for the selected fetch
+    # Fetch limit is constant for selected fetch
     hs_fetch_line = np.full(
         len(duration_range),
         hs_f
     )
 
-    # Depth limit is constant for the selected depth
+    # Depth limit is constant for selected depth
     hs_depth_line = np.full(
         len(duration_range),
         hs_b
@@ -478,7 +473,7 @@ else:
         )
     )
 
-    # Calculate selected-duration marker
+    # Selected-duration marker
     selected_hs = hs_final_at_duration(
         U,
         fetch_m,
@@ -486,7 +481,7 @@ else:
         depth_m
     )
 
-    # Ensure chart marker matches headline result
+    # Ensure marker matches headline result
     assert abs(selected_hs - hs) < 1e-9
 
     # Create chart
@@ -523,7 +518,6 @@ else:
         label="Final constrained Hs"
     )
 
-    # Selected duration marker
     ax.scatter(
         duration_hours,
         selected_hs,
@@ -543,11 +537,13 @@ else:
     ax.set_ylabel("Significant wave height Hs (m)")
 
     ax.set_title(
-        "SMB Significant Wave Height "
-        "versus Wind Duration"
+        "SMB Significant Wave Height versus Wind Duration"
     )
 
-    ax.set_xlim(0, max_duration)
+    ax.set_xlim(
+        0,
+        duration_hours + 1.0
+    )
 
     ax.grid(True, alpha=0.3)
     ax.legend()
@@ -559,9 +555,9 @@ else:
     plt.close(fig)
 
     st.caption(
+        "The x-axis ends one hour after the entered wind duration. "
         "The final constrained curve is the lowest of the "
-        "duration-only, fetch and depth limits at each duration. "
-        "The selected-duration marker should match the headline Hs."
+        "duration-only, fetch and depth limits."
     )
 
 
@@ -572,14 +568,9 @@ else:
     st.header("Export results")
 
     csv_buffer = io.StringIO()
-
     writer = csv.writer(csv_buffer)
 
-    writer.writerow([
-        "Parameter",
-        "Value",
-        "Unit"
-    ])
+    writer.writerow(["Parameter", "Value", "Unit"])
 
     writer.writerow([
         "Wind speed",
