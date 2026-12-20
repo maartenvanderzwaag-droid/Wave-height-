@@ -6,22 +6,72 @@ import csv
 import io
 import math
 
-# --------------------------------------------------
-# SMB WAVE CALCULATOR
-# --------------------------------------------------
+# ==================================================
+# CONSTANTS
+# ==================================================
 
 G = 9.81
-
-# Fixed significant breaker index
 GAMMA_BR = 0.55
 
+KNOT_TO_MS = 0.514444
+NM_TO_M = 1852.0
+KM_TO_M = 1000.0
 
-# --------------------------------------------------
+# Representative wind speeds for Beaufort forces (m/s).
+# Approximate midpoints of standard wind-speed ranges.
+BEAUFORT_MS = {
+    0: 0.0,
+    1: 0.9,
+    2: 2.45,
+    3: 4.4,
+    4: 6.7,
+    5: 9.35,
+    6: 12.3,
+    7: 15.5,
+    8: 18.95,
+    9: 22.6,
+    10: 26.45,
+    11: 30.55,
+    12: 33.5
+}
+
+
+# ==================================================
+# UNIT CONVERSIONS
+# ==================================================
+
+def wind_to_ms(value, unit):
+
+    if unit == "m/s":
+        return value
+
+    elif unit == "knots":
+        return value * KNOT_TO_MS
+
+    elif unit == "Beaufort":
+        return BEAUFORT_MS[int(value)]
+
+    raise ValueError("Unknown wind unit")
+
+
+def fetch_to_m(value, unit):
+
+    if unit == "km":
+        return value * KM_TO_M
+
+    elif unit == "nautical miles":
+        return value * NM_TO_M
+
+    raise ValueError("Unknown fetch unit")
+
+
+# ==================================================
 # SMB FETCH-LIMITED EQUATIONS
-# --------------------------------------------------
+# ==================================================
 
 def hs_fetch(U, F):
     """Fetch-limited significant wave height (m)."""
+
     if U <= 0 or F <= 0:
         return 0.0
 
@@ -36,6 +86,7 @@ def hs_fetch(U, F):
 
 def ts_fetch(U, F):
     """Fetch-limited significant wave period (seconds)."""
+
     if U <= 0 or F <= 0:
         return 0.0
 
@@ -48,9 +99,9 @@ def ts_fetch(U, F):
     )
 
 
-# --------------------------------------------------
+# ==================================================
 # SMB MINIMUM DURATION EQUATION
-# --------------------------------------------------
+# ==================================================
 
 def minimum_duration_hours(U, log_X):
     """
@@ -73,23 +124,25 @@ def minimum_duration_hours(U, log_X):
         + 0.8798 * log_X
     )
 
-    return (
-        0.00183
-        * (U / G)
-        * math.exp(exponent)
-    )
+    try:
+        return (
+            0.00183
+            * (U / G)
+            * math.exp(exponent)
+        )
+
+    except OverflowError:
+        return float("inf")
 
 
-# --------------------------------------------------
+# ==================================================
 # INVERT DURATION EQUATION
-# --------------------------------------------------
+# ==================================================
 
 def equivalent_fetch_from_duration(U, duration_hours):
     """
-    Calculates the equivalent dimensionless fetch
-    corresponding to the specified wind duration.
-
-    Uses bisection to solve the SMB duration equation.
+    Calculates equivalent dimensionless fetch
+    corresponding to the entered wind duration.
     """
 
     if U <= 0 or duration_hours <= 0:
@@ -98,11 +151,11 @@ def equivalent_fetch_from_duration(U, duration_hours):
     low = -50.0
     high = 50.0
 
-    # Check that the solution is bracketed
     if minimum_duration_hours(U, low) > duration_hours:
         return 0.0
 
     for _ in range(150):
+
         mid = (low + high) / 2
 
         calculated_duration = minimum_duration_hours(
@@ -119,21 +172,19 @@ def equivalent_fetch_from_duration(U, duration_hours):
     return math.exp(log_X)
 
 
-# --------------------------------------------------
+# ==================================================
 # DEPTH-LIMITED WAVE HEIGHT
-# --------------------------------------------------
+# ==================================================
 
 def hs_depth_limited(depth_m):
-    """
-    Significant breaker index is fixed at 0.55.
-    """
+    """Fixed significant breaker index of 0.55."""
 
     return GAMMA_BR * depth_m
 
 
-# --------------------------------------------------
+# ==================================================
 # STREAMLIT PAGE
-# --------------------------------------------------
+# ==================================================
 
 st.set_page_config(
     page_title="SMB Wave Height Calculator",
@@ -145,7 +196,7 @@ st.title("SMB Wave Height Calculator")
 
 st.write(
     "Calculate significant wave height and wave period "
-    "using the SMB fetch-limited, duration-limited and "
+    "using SMB fetch-limited, duration-limited and "
     "depth-limited methods."
 )
 
@@ -154,27 +205,96 @@ st.info(
 )
 
 
-# --------------------------------------------------
+# ==================================================
 # USER INPUTS
-# --------------------------------------------------
+# ==================================================
 
 st.sidebar.header("Input parameters")
 
-U = st.sidebar.number_input(
-    "Wind speed (m/s)",
-    min_value=0.1,
-    max_value=100.0,
-    value=10.0,
-    step=0.5
+
+# --------------------------------------------------
+# WIND UNIT
+# Default: knots
+# --------------------------------------------------
+
+wind_unit = st.sidebar.selectbox(
+    "Wind speed unit",
+    ["knots", "m/s", "Beaufort"],
+    index=0
 )
 
-fetch_km = st.sidebar.number_input(
-    "Fetch length (km)",
-    min_value=0.01,
-    max_value=10000.0,
-    value=10.0,
-    step=1.0
+if wind_unit == "knots":
+
+    wind_input = st.sidebar.number_input(
+        "Wind speed (knots)",
+        min_value=0.1,
+        max_value=200.0,
+        value=19.4,
+        step=1.0
+    )
+
+elif wind_unit == "m/s":
+
+    wind_input = st.sidebar.number_input(
+        "Wind speed (m/s)",
+        min_value=0.1,
+        max_value=100.0,
+        value=10.0,
+        step=0.5
+    )
+
+else:
+
+    wind_input = st.sidebar.selectbox(
+        "Beaufort force",
+        list(range(13)),
+        index=5
+    )
+
+
+# Convert wind speed to m/s
+U = wind_to_ms(wind_input, wind_unit)
+
+
+# --------------------------------------------------
+# FETCH UNIT
+# Default: nautical miles
+# --------------------------------------------------
+
+fetch_unit = st.sidebar.selectbox(
+    "Fetch distance unit",
+    ["nautical miles", "km"],
+    index=0
 )
+
+if fetch_unit == "nautical miles":
+
+    fetch_input = st.sidebar.number_input(
+        "Fetch length (nautical miles)",
+        min_value=0.01,
+        max_value=10000.0,
+        value=5.4,
+        step=0.5
+    )
+
+else:
+
+    fetch_input = st.sidebar.number_input(
+        "Fetch length (km)",
+        min_value=0.01,
+        max_value=10000.0,
+        value=10.0,
+        step=1.0
+    )
+
+
+# Convert fetch to metres
+fetch_m = fetch_to_m(fetch_input, fetch_unit)
+
+
+# --------------------------------------------------
+# WIND DURATION
+# --------------------------------------------------
 
 duration_hours = st.sidebar.number_input(
     "Wind duration (hours)",
@@ -184,6 +304,11 @@ duration_hours = st.sidebar.number_input(
     step=0.5
 )
 
+
+# --------------------------------------------------
+# WATER DEPTH
+# --------------------------------------------------
+
 depth_m = st.sidebar.number_input(
     "Water depth at breaking location (m)",
     min_value=0.1,
@@ -192,24 +317,58 @@ depth_m = st.sidebar.number_input(
     step=0.5
 )
 
-fetch_m = fetch_km * 1000.0
+
+# ==================================================
+# DISPLAY CONVERTED INPUTS
+# ==================================================
+
+st.subheader("Converted input values")
+
+input_col1, input_col2, input_col3 = st.columns(3)
+
+with input_col1:
+    st.metric(
+        "Wind speed",
+        f"{U:.2f} m/s"
+    )
+
+with input_col2:
+    st.metric(
+        "Fetch",
+        f"{fetch_m / 1000:.2f} km"
+    )
+
+with input_col3:
+    st.metric(
+        "Fetch",
+        f"{fetch_m / NM_TO_M:.2f} NM"
+    )
 
 
-# --------------------------------------------------
+if U <= 0:
+    st.error(
+        "Wind speed must be greater than zero. "
+        "Beaufort 0 represents calm conditions."
+    )
+    st.stop()
+
+
+# ==================================================
 # FETCH-LIMITED RESULTS
-# --------------------------------------------------
+# ==================================================
 
 hs_f = hs_fetch(U, fetch_m)
 ts_f = ts_fetch(U, fetch_m)
 
 
-# --------------------------------------------------
+# ==================================================
 # DURATION-LIMITED RESULTS
-# --------------------------------------------------
+# ==================================================
 
 dimensionless_fetch_duration = (
     equivalent_fetch_from_duration(
-        U, duration_hours
+        U,
+        duration_hours
     )
 )
 
@@ -222,23 +381,23 @@ hs_d = hs_fetch(U, fetch_duration_m)
 ts_d = ts_fetch(U, fetch_duration_m)
 
 
-# --------------------------------------------------
+# ==================================================
 # DEPTH-LIMITED RESULTS
-# --------------------------------------------------
+# ==================================================
 
 hs_b = hs_depth_limited(depth_m)
 
 
-# --------------------------------------------------
+# ==================================================
 # FINAL SIGNIFICANT WAVE HEIGHT
-# --------------------------------------------------
+# ==================================================
 
 hs = min(hs_f, hs_d, hs_b)
 
 
-# --------------------------------------------------
+# ==================================================
 # FINAL SIGNIFICANT WAVE PERIOD
-# --------------------------------------------------
+# ==================================================
 
 # Period is limited by fetch and duration.
 # No shallow-water period transformation is applied.
@@ -246,21 +405,26 @@ hs = min(hs_f, hs_d, hs_b)
 ts = min(ts_f, ts_d)
 
 
-# --------------------------------------------------
-# DETERMINE LIMITING CONDITION
-# --------------------------------------------------
+# ==================================================
+# LIMITING CONDITION
+# ==================================================
 
 if hs_b <= hs_f and hs_b <= hs_d:
+
     limiting_condition = "Depth-limited"
+
 elif hs_d <= hs_f:
+
     limiting_condition = "Duration-limited"
+
 else:
+
     limiting_condition = "Fetch-limited"
 
 
-# --------------------------------------------------
+# ==================================================
 # RESULTS
-# --------------------------------------------------
+# ==================================================
 
 st.header("Calculation results")
 
@@ -285,15 +449,20 @@ with col3:
     )
 
 
+# ==================================================
+# WAVE HEIGHT TABLE
+# ==================================================
+
 st.subheader("Wave height limits")
 
-results = {
+height_results = {
     "Calculation": [
         "Fetch-limited wave height",
         "Duration-limited wave height",
         "Depth-limited wave height",
         "Final significant wave height"
     ],
+
     "Significant wave height (m)": [
         round(hs_f, 3),
         round(hs_d, 3),
@@ -302,8 +471,12 @@ results = {
     ]
 }
 
-st.table(results)
+st.table(height_results)
 
+
+# ==================================================
+# WAVE PERIOD TABLE
+# ==================================================
 
 st.subheader("Wave period limits")
 
@@ -313,6 +486,7 @@ period_results = {
         "Duration-limited wave period",
         "Final significant wave period"
     ],
+
     "Wave period (s)": [
         round(ts_f, 3),
         round(ts_d, 3),
@@ -323,9 +497,9 @@ period_results = {
 st.table(period_results)
 
 
-# --------------------------------------------------
-# DISPLAY BREAKER INDEX
-# --------------------------------------------------
+# ==================================================
+# DEPTH LIMITATION
+# ==================================================
 
 st.subheader("Depth limitation")
 
@@ -346,9 +520,9 @@ st.write(
 )
 
 
-# --------------------------------------------------
+# ==================================================
 # FETCH RANGE FOR CHARTS
-# --------------------------------------------------
+# ==================================================
 
 max_fetch = max(
     fetch_m * 1.5,
@@ -363,9 +537,9 @@ fetch_values = np.linspace(
 )
 
 
-# --------------------------------------------------
+# ==================================================
 # WAVE HEIGHT CHART
-# --------------------------------------------------
+# ==================================================
 
 hs_fetch_curve = np.array([
     hs_fetch(U, F)
@@ -412,13 +586,13 @@ ax1.axhline(
 )
 
 ax1.axvline(
-    fetch_km,
+    fetch_m / 1000,
     linestyle=":",
     label="Selected fetch"
 )
 
 ax1.scatter(
-    [fetch_km],
+    [fetch_m / 1000],
     [hs],
     zorder=5
 )
@@ -434,9 +608,9 @@ st.pyplot(fig1)
 plt.close(fig1)
 
 
-# --------------------------------------------------
+# ==================================================
 # WAVE PERIOD CHART
-# --------------------------------------------------
+# ==================================================
 
 ts_fetch_curve = np.array([
     ts_fetch(U, F)
@@ -465,13 +639,13 @@ ax2.plot(
 )
 
 ax2.axvline(
-    fetch_km,
+    fetch_m / 1000,
     linestyle=":",
     label="Selected fetch"
 )
 
 ax2.scatter(
-    [fetch_km],
+    [fetch_m / 1000],
     [ts],
     zorder=5
 )
@@ -487,9 +661,9 @@ st.pyplot(fig2)
 plt.close(fig2)
 
 
-# --------------------------------------------------
+# ==================================================
 # CSV DOWNLOAD
-# --------------------------------------------------
+# ==================================================
 
 csv_buffer = io.StringIO()
 
@@ -501,20 +675,95 @@ writer.writerow([
     "Unit"
 ])
 
-writer.writerow(["Wind speed", U, "m/s"])
-writer.writerow(["Fetch", fetch_km, "km"])
-writer.writerow(["Wind duration", duration_hours, "hours"])
-writer.writerow(["Breaking depth", depth_m, "m"])
-writer.writerow(["Significant breaker index", GAMMA_BR, "-"])
+writer.writerow([
+    "Wind speed entered",
+    wind_input,
+    wind_unit
+])
 
-writer.writerow(["Fetch-limited Hs", hs_f, "m"])
-writer.writerow(["Duration-limited Hs", hs_d, "m"])
-writer.writerow(["Depth-limited Hs", hs_b, "m"])
-writer.writerow(["Final significant Hs", hs, "m"])
+writer.writerow([
+    "Wind speed converted",
+    U,
+    "m/s"
+])
 
-writer.writerow(["Fetch-limited Ts", ts_f, "s"])
-writer.writerow(["Duration-limited Ts", ts_d, "s"])
-writer.writerow(["Final significant Ts", ts, "s"])
+writer.writerow([
+    "Fetch entered",
+    fetch_input,
+    fetch_unit
+])
+
+writer.writerow([
+    "Fetch converted",
+    fetch_m,
+    "m"
+])
+
+writer.writerow([
+    "Fetch converted",
+    fetch_m / 1000,
+    "km"
+])
+
+writer.writerow([
+    "Wind duration",
+    duration_hours,
+    "hours"
+])
+
+writer.writerow([
+    "Breaking depth",
+    depth_m,
+    "m"
+])
+
+writer.writerow([
+    "Significant breaker index",
+    GAMMA_BR,
+    "-"
+])
+
+writer.writerow([
+    "Fetch-limited Hs",
+    hs_f,
+    "m"
+])
+
+writer.writerow([
+    "Duration-limited Hs",
+    hs_d,
+    "m"
+])
+
+writer.writerow([
+    "Depth-limited Hs",
+    hs_b,
+    "m"
+])
+
+writer.writerow([
+    "Final significant Hs",
+    hs,
+    "m"
+])
+
+writer.writerow([
+    "Fetch-limited Ts",
+    ts_f,
+    "s"
+])
+
+writer.writerow([
+    "Duration-limited Ts",
+    ts_d,
+    "s"
+])
+
+writer.writerow([
+    "Final significant Ts",
+    ts,
+    "s"
+])
 
 writer.writerow([
     "Limiting condition",
@@ -530,33 +779,41 @@ st.download_button(
 )
 
 
-# --------------------------------------------------
-# NOTES AND ASSUMPTIONS
-# --------------------------------------------------
+# ==================================================
+# CALCULATION METHOD AND ASSUMPTIONS
+# ==================================================
 
 with st.expander("Calculation method and assumptions"):
 
     st.markdown("""
+    **Wind speed conversions**
+
+    - 1 knot = 0.514444 m/s.
+    - Beaufort values use representative wind speeds
+      based on approximate midpoints of standard ranges.
+
+    **Fetch conversions**
+
+    - 1 nautical mile = 1852 metres.
+    - 1 kilometre = 1000 metres.
+
     **Fetch-limited significant wave height**
 
     \\[
     H_s = 0.283\\frac{U^2}{g}
-    \\tanh\\left[0.0125
-    \\left(\\frac{gF}{U^2}\\right)^{0.42}\\right]
+    \\tanh\\left[
+    0.0125\\left(\\frac{gF}{U^2}\\right)^{0.42}
+    \\right]
     \\]
 
     **Fetch-limited significant wave period**
 
     \\[
     T_s = 7.54\\frac{U}{g}
-    \\tanh\\left[0.077
-    \\left(\\frac{gF}{U^2}\\right)^{0.25}\\right]
+    \\tanh\\left[
+    0.077\\left(\\frac{gF}{U^2}\\right)^{0.25}
+    \\right]
     \\]
-
-    **Duration limitation**
-
-    The SMB minimum-duration equation is inverted numerically
-    to calculate an equivalent fetch for the entered wind duration.
 
     **Depth limitation**
 
@@ -564,23 +821,19 @@ with st.expander("Calculation method and assumptions"):
     H_{s,b}=0.55h_b
     \\]
 
-    The significant breaker index is fixed at 0.55.
-
-    **Final wave height**
+    **Final significant wave height**
 
     \\[
     H_s=\\min(H_{s,f},H_{s,d},H_{s,b})
     \\]
 
-    **Important assumptions**
+    **Assumptions**
 
-    - Wind speed is entered in m/s.
-    - Fetch is entered in km.
-    - Wind duration is entered in hours.
-    - Water depth is entered in metres.
-    - Water depth is the depth at the breaking location.
-    - The depth cap is an empirical approximation for irregular waves.
-    - The model does not calculate the breaking location from an offshore
-      wave condition or seabed profile.
+    - All internal calculations use m/s and metres.
+    - The significant breaker index is fixed at 0.55.
+    - The depth cap is an empirical approximation.
+    - The model does not calculate the breaking location
+      from offshore conditions or seabed profile.
     - Wave period is not transformed for shallow-water effects.
     """)
+
