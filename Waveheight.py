@@ -1,9 +1,7 @@
-import streamlit as st
-import numpy as np
-import matplotlib.pyplot as plt
 import csv
 import io
 import math
+from dataclasses import dataclass
 
 # --------------------------------------------------
 # CONSTANTS
@@ -32,12 +30,12 @@ BEAUFORT_MS = {
     12: 33.5
 }
 
+
 # --------------------------------------------------
 # SMB FETCH-LIMITED EQUATIONS
 # --------------------------------------------------
 
 def hs_fetch(U, F):
-    """Fetch-limited significant wave height in metres."""
 
     if U <= 0 or F <= 0:
         return 0.0
@@ -47,12 +45,11 @@ def hs_fetch(U, F):
     return (
         (U**2 / G)
         * 0.283
-        * np.tanh(0.0125 * X**0.42)
+        * math.tanh(0.0125 * X**0.42)
     )
 
 
 def ts_fetch(U, F):
-    """Fetch-limited significant wave period in seconds."""
 
     if U <= 0 or F <= 0:
         return 0.0
@@ -62,7 +59,7 @@ def ts_fetch(U, F):
     return (
         (U / G)
         * 7.54
-        * np.tanh(0.077 * X**0.25)
+        * math.tanh(0.077 * X**0.25)
     )
 
 
@@ -71,11 +68,6 @@ def ts_fetch(U, F):
 # --------------------------------------------------
 
 def minimum_duration_hours(U, log_X):
-    """
-    Minimum duration in hours for dimensionless fetch.
-
-    log_X = ln(gF/U²)
-    """
 
     if U <= 0:
         return float("inf")
@@ -95,6 +87,7 @@ def minimum_duration_hours(U, log_X):
     )
 
     try:
+
         return (
             0.00183
             * (U / G)
@@ -102,14 +95,14 @@ def minimum_duration_hours(U, log_X):
         )
 
     except OverflowError:
+
         return float("inf")
 
 
-def equivalent_fetch_from_duration(U, duration_hours):
-    """
-    Invert the SMB duration relationship to calculate
-    equivalent dimensionless fetch.
-    """
+def equivalent_fetch_from_duration(
+    U,
+    duration_hours
+):
 
     if U <= 0 or duration_hours <= 0:
         return 0.0
@@ -127,37 +120,38 @@ def equivalent_fetch_from_duration(U, duration_hours):
         )
 
         if duration_at_mid < duration_hours:
+
             low = mid
+
         else:
+
             high = mid
 
-    log_X = (low + high) / 2.0
+    return math.exp(
+        (low + high) / 2.0
+    )
 
-    return math.exp(log_X)
 
-
-def duration_limited_values(U, duration_hours):
-    """
-    Calculate equivalent fetch, duration-limited Hs
-    and duration-limited Ts.
-    """
+def duration_limited_values(
+    U,
+    duration_hours
+):
 
     if U <= 0 or duration_hours <= 0:
         return 0.0, 0.0, 0.0
 
-    dimensionless_fetch = equivalent_fetch_from_duration(
+    X = equivalent_fetch_from_duration(
         U,
         duration_hours
     )
 
-    equivalent_fetch_m = (
-        dimensionless_fetch * U**2 / G
+    F = X * U**2 / G
+
+    return (
+        F,
+        hs_fetch(U, F),
+        ts_fetch(U, F)
     )
-
-    hs = hs_fetch(U, equivalent_fetch_m)
-    ts = ts_fetch(U, equivalent_fetch_m)
-
-    return equivalent_fetch_m, hs, ts
 
 
 # --------------------------------------------------
@@ -165,48 +159,45 @@ def duration_limited_values(U, duration_hours):
 # --------------------------------------------------
 
 def hs_depth_limited(depth_m):
-    """Depth-limited significant wave height."""
 
     return GAMMA_BR * max(depth_m, 0.0)
 
 
 # --------------------------------------------------
-# WAVE-CURRENT INTERACTION
+# WAVE-CURRENT INTERACTION RESULT
 # --------------------------------------------------
 
-def projected_current(current_speed_ms, angle_deg):
-    """
-    Calculate the current component in the direction
-    of wave propagation.
+@dataclass(frozen=True)
+class CurrentResult:
 
-    0 degrees   = following current
-    90 degrees  = perpendicular current
-    180 degrees = opposing current
+    status: str
 
-    Positive Uc = following current.
-    Negative Uc = opposing current.
-    """
+    factor: float | None = None
 
-    Uc = (
-        current_speed_ms
-        * math.cos(math.radians(angle_deg))
-    )
+    wavelength_0: float | None = None
 
-    if abs(Uc) < 1e-12:
-        return 0.0
+    wavelength: float | None = None
 
-    return Uc
+    intrinsic_period: float | None = None
 
+    group_speed_ground: float | None = None
+
+    group_speed_0: float | None = None
+
+
+# --------------------------------------------------
+# FINITE-DEPTH DISPERSION RELATIONSHIP
+# --------------------------------------------------
 
 def intrinsic_wave_properties(k, depth_m):
     """
-    Calculate intrinsic angular frequency and
+    Return intrinsic angular frequency and
     intrinsic group velocity.
 
     sigma² = g k tanh(kh)
     """
 
-    if k <= 0:
+    if k == 0:
 
         return (
             0.0,
@@ -219,47 +210,52 @@ def intrinsic_wave_properties(k, depth_m):
         G * k * math.tanh(kh)
     )
 
-    phase_velocity = sigma / k
+    c_phase = sigma / k
 
-    # Avoid numerical overflow in deep water.
+    # Numerically stable evaluation of
+    # 2kh / sinh(2kh).
 
     if kh > 40.0:
 
-        depth_factor = 0.0
+        ratio = 0.0
 
     else:
 
-        depth_factor = (
+        ratio = (
             2.0 * kh
             / math.sinh(2.0 * kh)
         )
 
-    group_velocity = (
+    c_group = (
         0.5
-        * phase_velocity
-        * (1.0 + depth_factor)
+        * c_phase
+        * (1.0 + ratio)
     )
 
-    return sigma, group_velocity
+    return sigma, c_group
 
 
-def bisect_rising(function, low, high):
+# --------------------------------------------------
+# NUMERICAL ROOT SOLVER
+# --------------------------------------------------
+
+def bisect_rising(fn, low, high):
     """
-    Solve a continuous increasing function
-    using the bisection method.
+    Root of a continuous increasing function
+    with a sign bracket.
     """
 
-    if function(low) > 0 or function(high) < 0:
+    if fn(low) > 0 or fn(high) < 0:
 
         raise ValueError(
-            "Numerical root is not bracketed."
+            "Root is not bracketed."
         )
 
     for _ in range(90):
 
         mid = (low + high) / 2.0
 
-        if function(mid) < 0:
+        if fn(mid) < 0:
 
             low = mid
 
@@ -267,75 +263,71 @@ def bisect_rising(function, low, high):
 
             high = mid
 
-    return (low + high) / 2.0
+    return (
+        (low + high) / 2.0
+    )
 
+
+# --------------------------------------------------
+# WAVE-CURRENT AMPLIFICATION FACTOR
+# --------------------------------------------------
 
 def wave_current_interaction(
     period_s,
     depth_m,
-    current_ms
+    current_ms=0.0
 ):
     """
-    Finite-depth wave-current interaction.
+    Calculate linear wave-action transformation
+    at fixed absolute wave period.
 
-    Conservation of wave-action flux is used:
+    Positive current = following current.
+    Negative current = opposing current.
+
+    Amplification factor:
 
     Kc = sqrt[
         (sigma / omega)
         * Cg0 / (Cg + Uc)
     ]
-
-    omega = absolute angular frequency
-    sigma = intrinsic angular frequency
-    Cg0   = group velocity without current
-    Cg    = intrinsic group velocity with current
-    Uc    = signed along-wave current velocity
-
-    The model assumes a transformation from a
-    zero-current reference at the same water depth.
     """
-
-    result = {
-        "factor": None,
-        "wavelength_no_current": None,
-        "wavelength_current": None,
-        "intrinsic_period": None,
-        "group_velocity_no_current": None,
-        "group_velocity_ground": None,
-        "status": "No waves",
-        "blocked": False,
-        "near_blocking": False
-    }
 
     if period_s <= 0 or depth_m <= 0:
 
-        return result
+        return CurrentResult("No waves")
 
-    omega = 2.0 * math.pi / period_s
+    omega = (
+        2.0 * math.pi / period_s
+    )
 
-    Uc = current_ms
+    u = (
+        current_ms
+        if abs(current_ms) > 1e-12
+        else 0.0
+    )
 
     # ----------------------------------------------
-    # Solve dispersion equation without current:
-    #
-    # omega² = g k tanh(kh)
+    # No-current dispersion solution
     # ----------------------------------------------
 
-    k_high = 2.0 * max(
+    k_hi = 2.0 * max(
+
         omega**2 / G,
+
         omega / math.sqrt(G * depth_m)
     )
 
     while (
         intrinsic_wave_properties(
-            k_high,
+            k_hi,
             depth_m
         )[0] < omega
     ):
 
-        k_high *= 2.0
+        k_hi *= 2.0
 
     k0 = bisect_rising(
+
         lambda k: (
             intrinsic_wave_properties(
                 k,
@@ -343,64 +335,65 @@ def wave_current_interaction(
             )[0]
             - omega
         ),
+
         0.0,
-        k_high
+
+        k_hi
     )
 
-    _, Cg0 = intrinsic_wave_properties(
+    _, cg0 = intrinsic_wave_properties(
         k0,
         depth_m
     )
 
-    L0 = 2.0 * math.pi / k0
-
-    result["wavelength_no_current"] = L0
-    result["group_velocity_no_current"] = Cg0
+    L0 = (
+        2.0 * math.pi / k0
+    )
 
     # ----------------------------------------------
     # Zero-current conditions
     # ----------------------------------------------
 
-    if abs(Uc) < 1e-12:
+    if u == 0.0:
 
-        result.update({
-            "factor": 1.0,
-            "wavelength_current": L0,
-            "intrinsic_period": period_s,
-            "group_velocity_ground": Cg0,
-            "status": "No along-wave current"
-        })
-
-        return result
+        return CurrentResult(
+            "No along-wave current",
+            1.0,
+            L0,
+            L0,
+            period_s,
+            cg0,
+            cg0
+        )
 
     # ----------------------------------------------
-    # Dispersion equation with current:
-    #
-    # omega = sqrt(g k tanh(kh)) + k Uc
+    # Dispersion equation with current
     # ----------------------------------------------
 
-    def dispersion_function(k):
+    def dispersion(k):
 
         sigma, _ = intrinsic_wave_properties(
             k,
             depth_m
         )
 
-        return sigma + Uc * k - omega
+        return (
+            sigma
+            + u * k
+            - omega
+        )
 
     # ----------------------------------------------
     # Following current
     # ----------------------------------------------
 
-    if Uc > 0:
+    if u > 0.0:
 
         k = bisect_rising(
-            dispersion_function,
+            dispersion,
             0.0,
             k0
         )
-
-        status = "Following current"
 
     # ----------------------------------------------
     # Opposing current
@@ -408,180 +401,451 @@ def wave_current_interaction(
 
     else:
 
-        # No upstream propagation is possible
-        # if opposing current reaches the
-        # shallow-water long-wave velocity.
+        # No upstream propagation if opposing
+        # current reaches the shallow-water
+        # long-wave speed.
 
-        if -Uc >= math.sqrt(G * depth_m):
+        if -u >= math.sqrt(G * depth_m):
 
-            result.update({
-                "status": "Wave blocking",
-                "blocked": True
-            })
-
-            return result
+            return CurrentResult(
+                "Wave blocking",
+                wavelength_0=L0,
+                group_speed_0=cg0
+            )
 
         # Locate turning point where:
-        #
         # Cg + Uc = 0
 
         def negative_ground_group(k):
 
-            _, Cg = intrinsic_wave_properties(
+            _, cg = intrinsic_wave_properties(
                 k,
                 depth_m
             )
 
-            return -(Cg + Uc)
+            return -(cg + u)
 
-        k_high = k0
+        k_hi = k0
 
-        while negative_ground_group(k_high) < 0:
+        while negative_ground_group(k_hi) < 0:
 
-            k_high *= 2.0
+            k_hi *= 2.0
 
         k_turn = bisect_rising(
             negative_ground_group,
             0.0,
-            k_high
+            k_hi
         )
 
-        # Above the maximum absolute frequency,
-        # no propagating incident-wave solution exists.
+        # Check whether a propagating incident
+        # wave solution exists.
 
-        if dispersion_function(k_turn) <= omega * 1e-10:
+        if (
+            dispersion(k_turn)
+            <= omega * 1e-10
+        ):
 
-            result.update({
-                "status": "Wave blocking",
-                "blocked": True
-            })
-
-            return result
-
-        # Solve only on the incident-wave branch.
+            return CurrentResult(
+                "Wave blocking",
+                wavelength_0=L0,
+                group_speed_0=cg0
+            )
 
         k = bisect_rising(
-            dispersion_function,
+            dispersion,
             0.0,
             k_turn
         )
 
-        status = "Opposing current"
-
     # ----------------------------------------------
-    # Calculate current-modified wave properties
+    # Current-modified wave properties
     # ----------------------------------------------
 
-    sigma, Cg = intrinsic_wave_properties(
+    sigma, cg = intrinsic_wave_properties(
         k,
         depth_m
     )
 
-    Cg_ground = Cg + Uc
+    cg_ground = cg + u
 
-    if Cg_ground <= 0:
+    if cg_ground <= 0.0:
 
-        result.update({
-            "status": "Wave blocking",
-            "blocked": True
-        })
-
-        return result
+        return CurrentResult(
+            "Wave blocking",
+            wavelength_0=L0,
+            group_speed_0=cg0
+        )
 
     # ----------------------------------------------
-    # Wave height amplification factor
+    # Amplification factor
     # ----------------------------------------------
 
     Kc = math.sqrt(
         (sigma / omega)
-        * (Cg0 / Cg_ground)
+        * (cg0 / cg_ground)
     )
 
-    wavelength = 2.0 * math.pi / k
+    if u < 0:
 
-    intrinsic_period = 2.0 * math.pi / sigma
+        status = "Opposing current"
 
-    # Screening warning for near-blocking conditions.
-    # This is not a physical breaking criterion.
+    else:
 
-    near_blocking = (
-        Uc < 0
-        and Cg_ground < 0.20 * Cg0
-    )
+        status = "Following current"
 
-    if near_blocking:
+    # Near-blocking screening threshold.
+
+    if (
+        u < 0
+        and cg_ground < 0.20 * cg0
+    ):
 
         status = "Near wave blocking"
 
-    result.update({
-        "factor": Kc,
-        "wavelength_current": wavelength,
-        "intrinsic_period": intrinsic_period,
-        "group_velocity_ground": Cg_ground,
-        "status": status,
-        "near_blocking": near_blocking
-    })
+    return CurrentResult(
 
-    return result
+        status,
+
+        Kc,
+
+        L0,
+
+        2.0 * math.pi / k,
+
+        2.0 * math.pi / sigma,
+
+        cg_ground,
+
+        cg0
+    )
 
 
 # --------------------------------------------------
-# FINAL WAVE CONDITIONS
+# EFFECTIVE CURRENT COMPONENT
 # --------------------------------------------------
 
-def calculate_wave_conditions(
+def projected_current(
+    current_speed_ms,
+    angle_deg
+):
+    """
+    0 degrees = following current.
+    90 degrees = perpendicular current.
+    180 degrees = opposing current.
+    """
+
+    u = (
+        current_speed_ms
+        * math.cos(
+            math.radians(angle_deg)
+        )
+    )
+
+    if abs(u) < 1e-12:
+
+        return 0.0
+
+    return u
+
+
+# --------------------------------------------------
+# REFERENCE AMPLIFICATION FACTOR
+# --------------------------------------------------
+
+@dataclass(frozen=True)
+class ReferenceFactor:
+
+    period: float
+
+    height: float
+
+    mode: str
+
+    wave: CurrentResult
+
+    factor: float | None
+
+    blocking_period: float | None
+
+
+# --------------------------------------------------
+# CRITICAL WAVE BLOCKING PERIOD
+# --------------------------------------------------
+
+def critical_blocking_period(
+    depth_m,
+    current_ms
+):
+    """
+    Minimum incident absolute wave period
+    for linear propagation at this depth.
+    """
+
+    if current_ms >= -1e-12:
+
+        return None
+
+    if (
+        -current_ms
+        >= math.sqrt(G * depth_m)
+    ):
+
+        return math.inf
+
+    hi = 1.0 / depth_m
+
+    def f(k):
+
+        return -(
+            intrinsic_wave_properties(
+                k,
+                depth_m
+            )[1]
+            + current_ms
+        )
+
+    while f(hi) < 0:
+
+        hi *= 2.0
+
+    kturn = bisect_rising(
+        f,
+        0.0,
+        hi
+    )
+
+    omega_max = (
+
+        intrinsic_wave_properties(
+            kturn,
+            depth_m
+        )[0]
+
+        + current_ms * kturn
+    )
+
+    if omega_max > 0:
+
+        return (
+            2.0 * math.pi / omega_max
+        )
+
+    return math.inf
+
+
+# --------------------------------------------------
+# CALCULATE SINGLE REFERENCE AMPLIFICATION
+# --------------------------------------------------
+
+def make_reference(
     U,
     fetch_m,
     duration_hours,
     depth_m,
-    current_ms=0.0
+    current_ms=0.0,
+    mode="Entered duration"
 ):
     """
-    Calculate wave conditions including current
-    amplification and depth limitation.
+    Calculate ONE reference amplification factor.
+
+    This factor is reused throughout the
+    duration curve.
+
+    Available reference options:
+
+    1. Entered duration:
+       Use the minimum of fetch-limited and
+       duration-limited reference wave periods.
+
+    2. Fetch-limited maximum:
+       Use the maximum attainable fetch-limited
+       wave conditions, independent of duration.
     """
 
+    hf = hs_fetch(
+        U,
+        fetch_m
+    )
+
+    tf = ts_fetch(
+        U,
+        fetch_m
+    )
+
+    if mode == "Fetch-limited maximum":
+
+        href = hf
+
+        tref = tf
+
+    else:
+
+        _, hd, td = duration_limited_values(
+            U,
+            duration_hours
+        )
+
+        href = min(hf, hd)
+
+        tref = min(tf, td)
+
+    # Calculate amplification factor ONCE.
+
+    w = wave_current_interaction(
+        tref,
+        depth_m,
+        current_ms
+    )
+
+    # Reject unreliable reference conditions.
+
+    if w.status in (
+        "Wave blocking",
+        "Near wave blocking"
+    ):
+
+        factor = None
+
+    else:
+
+        factor = w.factor
+
+    return ReferenceFactor(
+
+        tref,
+
+        href,
+
+        mode,
+
+        w,
+
+        factor,
+
+        critical_blocking_period(
+            depth_m,
+            current_ms
+        )
+    )
+
+
+# --------------------------------------------------
+# CALCULATE FINAL WAVE CONDITIONS
+# --------------------------------------------------
+
+def calculate_waves(
+    U,
+    fetch_m,
+    duration_hours,
+    depth_m,
+    current_ms=0.0,
+    reference=None,
+    local_diagnostics=True
+):
+    """
+    Calculate final wave height using a constant
+    reference amplification factor.
+
+    Depth-limited waves are NOT amplified.
+    """
+
+    if reference is None:
+
+        reference = make_reference(
+            U,
+            fetch_m,
+            duration_hours,
+            depth_m,
+            current_ms
+        )
+
+    # ----------------------------------------------
     # Fetch-limited conditions
+    # ----------------------------------------------
 
-    hs_f = hs_fetch(U, fetch_m)
-    ts_f = ts_fetch(U, fetch_m)
+    hs_f = hs_fetch(
+        U,
+        fetch_m
+    )
 
+    ts_f = ts_fetch(
+        U,
+        fetch_m
+    )
+
+    # ----------------------------------------------
     # Duration-limited conditions
+    # ----------------------------------------------
 
-    fetch_duration_m, hs_d, ts_d = duration_limited_values(
+    fetch_d, hs_d, ts_d = duration_limited_values(
         U,
         duration_hours
     )
 
-    # Depth-limited height
+    # ----------------------------------------------
+    # Depth-limited conditions
+    # ----------------------------------------------
 
-    hs_b = hs_depth_limited(depth_m)
+    hs_b = hs_depth_limited(
+        depth_m
+    )
 
-    # SMB wave potential before current correction
-    # and depth limitation.
+    # ----------------------------------------------
+    # Uncorrected SMB conditions
+    # ----------------------------------------------
 
-    hs_potential = min(hs_f, hs_d)
+    hs_potential = min(
+        hs_f,
+        hs_d
+    )
 
-    # Absolute wave period
-
-    ts = min(ts_f, ts_d)
-
-    # Original result without current
+    ts = min(
+        ts_f,
+        ts_d
+    )
 
     hs_no_current = min(
         hs_potential,
         hs_b
     )
 
-    # Current correction
+    # ----------------------------------------------
+    # Local wave blocking diagnostic
+    # ----------------------------------------------
 
-    current_result = wave_current_interaction(
-        ts,
-        depth_m,
-        current_ms
+    local_blocked = (
+
+        ts > 0
+
+        and reference.blocking_period is not None
+
+        and ts <= (
+            reference.blocking_period
+            * (1.0 + 1e-10)
+        )
     )
 
-    Kc = current_result["factor"]
+    # Local dispersion is used only for:
+    #
+    # - Wavelength
+    # - Intrinsic wave period
+    # - Group velocity
+    # - Wave blocking diagnostics
+    #
+    # The local amplification factor is NOT
+    # used in the final Hs calculation.
+
+    if local_diagnostics:
+
+        wc = wave_current_interaction(
+            ts,
+            depth_m,
+            current_ms
+        )
+
+    else:
+
+        wc = None
 
     # ----------------------------------------------
     # Final significant wave height
@@ -591,408 +855,505 @@ def calculate_wave_conditions(
 
         hs_current_potential = 0.0
 
-        hs = 0.0
+        hs_final = 0.0
 
-        limiting_condition = "No waves"
+        applied_factor = 1.0
 
-    elif current_result["blocked"]:
+        limiting = "No waves"
 
-        # Do not interpret wave blocking as
-        # zero actual wave height.
+    # ----------------------------------------------
+    # Depth limited: NO current amplification
+    # ----------------------------------------------
+
+    elif hs_potential >= hs_b:
+
+        hs_current_potential = hs_b
+
+        hs_final = hs_b
+
+        applied_factor = 1.0
+
+        limiting = (
+            "Depth limited (no current factor)"
+        )
+
+    # ----------------------------------------------
+    # Reference factor unavailable
+    # ----------------------------------------------
+
+    elif reference.factor is None:
 
         hs_current_potential = None
 
-        hs = None
+        hs_final = None
 
-        limiting_condition = "Wave blocking"
+        applied_factor = None
+
+        limiting = (
+            "Reference factor unavailable"
+        )
+
+    # ----------------------------------------------
+    # Fetch or duration limited:
+    # apply SINGLE reference amplification factor
+    # ----------------------------------------------
 
     else:
 
-        # Apply current correction before
-        # depth limitation.
+        applied_factor = reference.factor
 
         hs_current_potential = (
-            Kc * hs_potential
+            applied_factor
+            * hs_potential
         )
 
-        hs = min(
+        # Apply depth limitation after
+        # current amplification.
+
+        hs_final = min(
             hs_current_potential,
             hs_b
         )
 
         if hs_b <= hs_current_potential:
 
-            limiting_condition = "Depth limited"
+            limiting = (
+                "Depth limited after correction"
+            )
 
         elif hs_d <= hs_f:
 
-            limiting_condition = "Duration limited"
+            limiting = "Duration limited"
 
         else:
 
-            limiting_condition = "Fetch limited"
+            limiting = "Fetch limited"
 
     # ----------------------------------------------
-    # Calculate actual change after depth limitation
+    # Actual change in Hs
     # ----------------------------------------------
 
     if (
-        hs is not None
+        hs_final is not None
         and hs_no_current > 0
     ):
 
-        change_percent = (
-            (hs / hs_no_current - 1.0)
-            * 100.0
-        )
+        change = (
+
+            hs_final / hs_no_current
+            - 1.0
+
+        ) * 100.0
 
     else:
 
-        change_percent = None
+        change = None
 
     # ----------------------------------------------
     # Wave steepness
     # ----------------------------------------------
 
-    wavelength = current_result[
-        "wavelength_current"
-    ]
-
     if (
-        wavelength is not None
-        and wavelength > 0
-        and hs is not None
+
+        hs_final is not None
+
+        and wc is not None
+
+        and wc.wavelength is not None
+
     ):
 
-        steepness = hs / wavelength
+        steepness = (
+            hs_final / wc.wavelength
+        )
 
     else:
 
         steepness = None
 
     return {
+
         "hs_f": hs_f,
-        "hs_d": hs_d,
-        "hs_b": hs_b,
+
         "ts_f": ts_f,
+
+        "fetch_d": fetch_d,
+
+        "hs_d": hs_d,
+
         "ts_d": ts_d,
-        "ts": ts,
+
+        "hs_b": hs_b,
+
         "hs_potential": hs_potential,
+
+        "ts": ts,
+
         "hs_no_current": hs_no_current,
+
+        "wc": wc,
+
         "hs_current_potential": hs_current_potential,
-        "hs": hs,
-        "fetch_duration_m": fetch_duration_m,
-        "limiting_condition": limiting_condition,
-        "change_percent": change_percent,
+
+        "hs": hs_final,
+
+        "limiting": limiting,
+
+        "change": change,
+
         "steepness": steepness,
-        "current_result": current_result
+
+        "reference": reference,
+
+        "applied_factor": applied_factor,
+
+        "local_blocked": local_blocked
     }
 
+
+# --------------------------------------------------
+# FINAL HS AT A GIVEN DURATION
+# --------------------------------------------------
 
 def hs_final_at_duration(
     U,
     fetch_m,
     duration_hours,
     depth_m,
-    current_ms=0.0
+    current_ms=0.0,
+    reference=None
 ):
 
-    result = calculate_wave_conditions(
+    return calculate_waves(
+
         U,
+
         fetch_m,
+
         duration_hours,
+
         depth_m,
-        current_ms
+
+        current_ms,
+
+        reference,
+
+        local_diagnostics=False
+
+    )["hs"]
+
+
+# --------------------------------------------------
+# STREAMLIT APPLICATION
+# --------------------------------------------------
+
+def main():
+
+    import streamlit as st
+    import numpy as np
+    import matplotlib.pyplot as plt
+
+    st.set_page_config(
+        page_title="SMB Wave Calculator",
+        page_icon="🌊",
+        layout="wide"
     )
 
-    return result["hs"]
-
-
-def format_value(value, decimals=2, unit=""):
-    """Format a result that may be unavailable."""
-
-    if value is None:
-
-        return "Unavailable"
-
-    return f"{value:.{decimals}f}{unit}"
-
-
-# --------------------------------------------------
-# STREAMLIT PAGE
-# --------------------------------------------------
-
-st.set_page_config(
-    page_title="SMB Wave Calculator",
-    page_icon="🌊",
-    layout="wide"
-)
-
-st.title(
-    "SMB Wave Height Calculator"
-)
-
-st.write(
-    "Calculate fetch-limited, duration-limited "
-    "and depth-limited significant wave conditions, "
-    "including wave-current interaction."
-)
-
-st.caption(
-    "Depth limitation uses a fixed significant "
-    "breaker index of 0.55. "
-    "Current correction uses finite-depth "
-    "linear wave-action conservation."
-)
-
-# --------------------------------------------------
-# WIND AND FETCH INPUTS
-# --------------------------------------------------
-
-st.header("Input conditions")
-
-col1, col2 = st.columns(2)
-
-with col1:
-
-    wind_unit = st.selectbox(
-        "Wind speed units",
-        ["knots", "Beaufort", "m/s"],
-        index=0
+    st.title(
+        "SMB Wave Height Calculator"
     )
 
-    if wind_unit == "knots":
+    st.write(
+        "Calculate fetch-limited, duration-limited "
+        "and depth-limited significant waves, "
+        "including a fixed wave-current "
+        "amplification factor."
+    )
 
-        wind_value = st.number_input(
-            "Wind speed (knots)",
-            min_value=0.0,
-            value=10.0,
+    st.caption(
+        "Fixed significant breaker index: 0.55. "
+        "Preliminary estimates; not a navigation "
+        "or engineering design tool."
+    )
+
+    # --------------------------------------------------
+    # INPUT CONDITIONS
+    # --------------------------------------------------
+
+    st.header("Input conditions")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+
+        wind_unit = st.selectbox(
+
+            "Wind speed units",
+
+            ["knots", "Beaufort", "m/s"]
+        )
+
+        if wind_unit == "knots":
+
+            wind_value = st.number_input(
+
+                "Wind speed (knots)",
+
+                min_value=0.0,
+
+                value=10.0,
+
+                step=1.0
+            )
+
+            U = wind_value * KNOT_TO_MS
+
+        elif wind_unit == "Beaufort":
+
+            wind_value = st.selectbox(
+
+                "Beaufort force",
+
+                list(range(13)),
+
+                index=6
+            )
+
+            U = BEAUFORT_MS[wind_value]
+
+            st.caption(
+                f"Representative wind speed: "
+                f"{U:.2f} m/s"
+            )
+
+        else:
+
+            wind_value = st.number_input(
+
+                "Wind speed (m/s)",
+
+                min_value=0.0,
+
+                value=10.0,
+
+                step=0.5
+            )
+
+            U = wind_value
+
+    with col2:
+
+        fetch_unit = st.selectbox(
+
+            "Fetch units",
+
+            ["nautical miles", "km"]
+        )
+
+        if fetch_unit == "nautical miles":
+
+            fetch_value = st.number_input(
+
+                "Fetch (nautical miles)",
+
+                min_value=0.0,
+
+                value=10.0,
+
+                step=1.0
+            )
+
+            fetch_m = (
+                fetch_value * NM_TO_M
+            )
+
+        else:
+
+            fetch_value = st.number_input(
+
+                "Fetch (km)",
+
+                min_value=0.0,
+
+                value=10.0,
+
+                step=1.0
+            )
+
+            fetch_m = (
+                fetch_value * KM_TO_M
+            )
+
+    # --------------------------------------------------
+    # WIND DURATION AND WATER DEPTH
+    # --------------------------------------------------
+
+    col3, col4 = st.columns(2)
+
+    with col3:
+
+        duration_hours = st.number_input(
+
+            "Wind duration (hours)",
+
+            min_value=0.01,
+
+            value=4.0,
+
             step=1.0
         )
 
-        U = wind_value * KNOT_TO_MS
+    with col4:
 
-    elif wind_unit == "Beaufort":
+        depth_m = st.number_input(
 
-        beaufort_value = st.selectbox(
-            "Beaufort force",
-            list(range(13)),
-            index=6
-        )
+            "Water depth at breaking location (m)",
 
-        U = BEAUFORT_MS[beaufort_value]
+            min_value=0.01,
 
-        wind_value = beaufort_value
+            value=3.0,
 
-        st.caption(
-            f"Representative wind speed: {U:.2f} m/s"
-        )
-
-    else:
-
-        wind_value = st.number_input(
-            "Wind speed (m/s)",
-            min_value=0.0,
-            value=10.0,
             step=0.5
         )
 
-        U = wind_value
+    # --------------------------------------------------
+    # CURRENT CONDITIONS
+    # --------------------------------------------------
 
-
-with col2:
-
-    fetch_unit = st.selectbox(
-        "Fetch units",
-        ["nautical miles", "km"],
-        index=0
+    st.subheader(
+        "Current conditions"
     )
 
-    if fetch_unit == "nautical miles":
+    col5, col6 = st.columns(2)
 
-        fetch_value = st.number_input(
-            "Fetch (nautical miles)",
-            min_value=0.0,
-            value=10.0,
-            step=1.0
+    with col5:
+
+        current_unit = st.selectbox(
+
+            "Current speed units",
+
+            ["knots", "m/s"]
         )
-
-        fetch_m = fetch_value * NM_TO_M
-
-    else:
-
-        fetch_value = st.number_input(
-            "Fetch (km)",
-            min_value=0.0,
-            value=10.0,
-            step=1.0
-        )
-
-        fetch_m = fetch_value * KM_TO_M
-
-
-# --------------------------------------------------
-# DURATION AND WATER DEPTH
-# --------------------------------------------------
-
-col3, col4 = st.columns(2)
-
-with col3:
-
-    duration_hours = st.number_input(
-        "Wind duration (hours)",
-        min_value=0.01,
-        value=4.0,
-        step=1.0
-    )
-
-with col4:
-
-    depth_m = st.number_input(
-        "Water depth at breaking location (m)",
-        min_value=0.01,
-        value=3.0,
-        step=0.5
-    )
-
-
-# --------------------------------------------------
-# CURRENT INPUTS
-# --------------------------------------------------
-
-st.subheader("Current conditions")
-
-col5, col6 = st.columns(2)
-
-with col5:
-
-    current_unit = st.selectbox(
-        "Current speed units",
-        ["knots", "m/s"],
-        index=0
-    )
-
-    if current_unit == "knots":
 
         current_value = st.number_input(
-            "Current speed (knots)",
+
+            f"Current speed ({current_unit})",
+
             min_value=0.0,
+
             value=0.0,
+
             step=0.1,
+
             format="%.2f"
         )
 
-        current_speed_ms = (
-            current_value * KNOT_TO_MS
+        if current_unit == "knots":
+
+            current_speed_ms = (
+                current_value * KNOT_TO_MS
+            )
+
+        else:
+
+            current_speed_ms = current_value
+
+    with col6:
+
+        angle_deg = st.slider(
+
+            "Angle between wave and current direction (°)",
+
+            min_value=0,
+
+            max_value=180,
+
+            value=180,
+
+            step=1,
+
+            help=(
+
+                "0° = following current. "
+
+                "90° = perpendicular current. "
+
+                "180° = opposing current. "
+
+                "Use the direction in which "
+                "the waves and current travel."
+            )
         )
 
-    else:
-
-        current_value = st.number_input(
-            "Current speed (m/s)",
-            min_value=0.0,
-            value=0.0,
-            step=0.1,
-            format="%.2f"
+        st.caption(
+            "0° following | "
+            "90° perpendicular | "
+            "180° opposing"
         )
 
-        current_speed_ms = current_value
+    current_ms = projected_current(
 
-with col6:
+        current_speed_ms,
 
-    current_angle = st.slider(
-        "Angle between wave and current direction (°)",
-        min_value=0,
-        max_value=180,
-        value=180,
-        step=1,
+        angle_deg
+    )
+
+    st.write(
+
+        f"Along-wave current: "
+
+        f"**{current_ms:+.3f} m/s** "
+
+        f"({current_ms / KNOT_TO_MS:+.2f} knots). "
+
+        "Negative = opposing current."
+    )
+
+    # --------------------------------------------------
+    # AMPLIFICATION REFERENCE OPTION
+    # --------------------------------------------------
+
+    reference_mode = st.selectbox(
+
+        "Amplification reference",
+
+        [
+            "Entered duration",
+            "Fetch-limited maximum"
+        ],
+
         help=(
-            "0° = following current. "
-            "90° = perpendicular current. "
-            "180° = opposing current. "
-            "Use the direction in which the waves "
-            "and current travel."
+
+            "Entered duration uses the maximum "
+            "attainable waves at the selected duration. "
+
+            "Fetch-limited maximum uses the period "
+            "for the full entered fetch, independent "
+            "of wind duration."
         )
     )
 
     st.caption(
-        "0° = following | "
-        "90° = perpendicular | "
-        "180° = opposing"
+
+        "A single current amplification factor "
+        "is used throughout the duration graph. "
+
+        "No amplification is applied when waves "
+        "are already depth limited."
     )
 
-# Calculate effective current component
+    # --------------------------------------------------
+    # METHODOLOGY AND ASSUMPTIONS
+    # --------------------------------------------------
 
-current_ms = projected_current(
-    current_speed_ms,
-    current_angle
-)
-
-st.write(
-    f"Effective current along wave direction: "
-    f"**{current_ms:+.3f} m/s** "
-    f"({current_ms / KNOT_TO_MS:+.2f} knots)"
-)
-
-if current_ms < 0:
-
-    st.caption(
-        "Opposing current: wave height and "
-        "steepness may increase."
-    )
-
-elif current_ms > 0:
-
-    st.caption(
-        "Following current: wave height may decrease."
-    )
-
-else:
-
-    st.caption(
-        "No along-wave current correction."
-    )
-
-
-# --------------------------------------------------
-# METHODOLOGY INFORMATION BUTTON
-# --------------------------------------------------
-
-if "show_methodology" not in st.session_state:
-
-    st.session_state.show_methodology = False
-
-if st.button("ℹ️ Methodology & assumptions"):
-
-    st.session_state.show_methodology = (
-        not st.session_state.show_methodology
-    )
-
-if st.session_state.show_methodology:
-
-    with st.container(border=True):
-
-        st.subheader("Calculation methodology")
+    with st.expander(
+        "ℹ️ Methodology & assumptions"
+    ):
 
         st.markdown(r"""
         The calculator uses the
         **Sverdrup–Munk–Bretschneider (SMB) method**
-        to estimate significant wave height (Hs)
-        and significant wave period (Ts).
-
-        Four processes are considered:
-
-        1. **Fetch limitation:** wave growth restricted
-           by available wind fetch.
-
-        2. **Duration limitation:** wave growth restricted
-           by wind duration.
-
-        3. **Wave-current interaction:** wave height,
-           wavelength and steepness modified by current.
-
-        4. **Depth limitation:** final wave height
-           restricted by water depth.
+        to estimate significant wave conditions.
 
         ### Fetch-limited wave height
 
@@ -1020,11 +1381,11 @@ if st.session_state.show_methodology:
 
         ### Duration limitation
 
-        The SMB minimum-duration relationship is inverted
+        The SMB minimum-duration formula is inverted
         numerically to determine the equivalent fetch
         corresponding to the entered wind duration.
 
-        ### Initial wave height and period
+        ### Initial wave conditions
 
         $$
         H_{s,0}=\min(H_{s,f},H_{s,d})
@@ -1034,24 +1395,43 @@ if st.session_state.show_methodology:
         T_s=\min(T_{s,f},T_{s,d})
         $$
 
-        ### Effective current component
+        ### Reference amplification factor
+
+        Unlike a duration-dependent amplification
+        model, this calculator uses one fixed
+        amplification factor.
+
+        Two reference methods are available:
+
+        **Entered duration**
+
+        $$
+        T_{ref}=\min(T_{s,f},T_{s,d})
+        $$
+
+        **Fetch-limited maximum**
+
+        $$
+        T_{ref}=T_{s,f}
+        $$
+
+        The reference amplification factor is
+        calculated once and applied across the
+        entire duration curve.
+
+        ### Effective current velocity
 
         $$
         U_c=V_c\cos(\theta)
         $$
 
-        Where:
+        ### Reference angular frequency
 
-        - Vc = magnitude of current velocity
-        - θ = angle between wave and current direction
-        - Uc > 0 represents a following current
-        - Uc < 0 represents an opposing current
+        $$
+        \omega=\frac{2\pi}{T_{ref}}
+        $$
 
         ### Finite-depth dispersion relationship
-
-        $$
-        \omega=\frac{2\pi}{T_s}
-        $$
 
         $$
         \sigma=\omega-kU_c
@@ -1067,50 +1447,23 @@ if st.session_state.show_methodology:
         C_g=
         \frac{1}{2}
         \frac{\sigma}{k}
-        \left[
+        \left(
         1+\frac{2kh}{\sinh(2kh)}
-        \right]
+        \right)
         $$
 
-        ### Wave height amplification factor
-
-        Conservation of wave-action flux gives:
+        ### Fixed amplification factor
 
         $$
-        K_c=
+        K_{ref}=
         \sqrt{
         \frac{\sigma}{\omega}
         \frac{C_{g,0}}{C_g+U_c}
         }
         $$
 
-        Where Cg,0 is the group velocity without
-        current at the same water depth.
-
-        - Opposing current generally gives Kc > 1.
-        - Following current generally gives Kc < 1.
-        - Zero current gives Kc = 1.
-
-        ### Wave blocking
-
-        Wave blocking occurs when the incident-wave
-        branch reaches:
-
-        $$
-        C_g+U_c=0
-        $$
-
-        If wave blocking is predicted, the linear
-        model cannot determine the final wave height.
-
-        Wave blocking does not mean that actual
-        wave height is zero.
-
-        ### Current-modified wave height
-
-        $$
-        H_{s,c}=K_cH_{s,0}
-        $$
+        The amplification factor is constant for
+        the chosen reference conditions.
 
         ### Depth limitation
 
@@ -1120,157 +1473,182 @@ if st.session_state.show_methodology:
 
         ### Final significant wave height
 
+        When the original SMB result is already
+        depth limited:
+
         $$
-        \boxed{
-        H_s=\min(
-        K_c\min(H_{s,f},H_{s,d}),
-        0.55h
+        H_s=H_{s,b}
+        $$
+
+        No current amplification is applied.
+
+        For fetch- or duration-limited waves:
+
+        $$
+        H_s=
+        \min(
+        K_{ref}H_{s,0},
+        H_{s,b}
         )
-        }
         $$
 
-        ### Current-modified wavelength
+        ### Combined final equation
 
         $$
-        L=\frac{2\pi}{k}
+        H_s(t)=
+        \begin{cases}
+        H_{s,b},&
+        H_{s,0}(t)\geq H_{s,b}
+        \\
+        \min(K_{ref}H_{s,0}(t),H_{s,b}),&
+        H_{s,0}(t)<H_{s,b}
+        \end{cases}
         $$
 
-        ### Intrinsic wave period
+        ### Wave blocking
+
+        Linear wave blocking occurs when:
 
         $$
-        T_{intrinsic}=\frac{2\pi}{\sigma}
+        C_g+U_c=0
         $$
 
-        ### Wave steepness
+        Wave blocking is retained as a diagnostic
+        and calculated independently of the fixed
+        amplification factor.
 
-        $$
-        S=\frac{H_s}{L}
-        $$
+        If the reference wave conditions themselves
+        are blocked or near blocking, the fixed
+        amplification factor is unavailable.
 
-        ---
-
-        ### Key assumptions
+        ### Important assumptions
 
         - Wind speed and direction are constant.
-        - Fetch is an effective straight-line distance.
-        - Wind blows continuously over the specified duration.
-        - Current is steady and vertically uniform.
-        - Current correction assumes transformation from
-          zero current into a gradually varying current
-          at the same water depth.
-        - The along-wave current component is used.
-        - Wave action is conserved before breaking.
-        - The breaker index is fixed at 0.55.
-        - Wave period is treated as an absolute period
-          measured by a stationary observer.
-        - Significant waves are represented by a
-          single characteristic wave period.
-        - No additional shoaling, refraction or diffraction
-          calculations are included.
-        - The effect of current on wind-wave generation
-          is not separately modelled.
-        - Near-blocking conditions are flagged when
-          ground-relative group velocity falls below 20%
-          of the zero-current group velocity.
 
-        ### Engineering limitations
+        - Fetch is represented by an effective
+          straight-line distance.
 
-        This is a preliminary wave estimation tool.
+        - Wind blows continuously over the
+          specified duration.
 
-        Linear wave-current interaction may overestimate
-        wave height close to wave blocking.
+        - Current speed and direction are constant.
 
-        The fixed depth-breaking limit does not explicitly
-        model current-induced wave breaking, dissipation
-        or reflection.
+        - The amplification factor is calculated
+          once from the selected reference period.
 
-        Detailed engineering and marine safety assessments
-        require validated wave models and site-specific data.
+        - Waves are NOT amplified if the original
+          SMB wave height is already depth limited.
+
+        - Amplified waves cannot exceed the
+          significant depth-breaking limit.
+
+        - The significant breaker index is 0.55.
+
+        - Local wavelength and intrinsic period
+          are calculated at the selected duration,
+          but local amplification is not applied.
+
+        - The model does not explicitly calculate
+          wind generation within a current,
+          wave reflection, current-induced breaking,
+          dissipation or directional refraction.
+
+        - A fixed amplification factor is a practical
+          screening approximation, not a physical
+          wave-action solution at all durations.
+
+        - For following currents, bypassing the
+          correction when waves become depth limited
+          can introduce a discontinuity.
+
+        - The reference factor is rejected when
+          ground-relative group velocity falls below
+          20% of its zero-current value. This is a
+          screening threshold, not a validated
+          breaking criterion.
+
+        - Results within a wave-blocking region
+          are screening estimates only.
+
+        - Detailed engineering and marine safety
+          assessments require a validated wave model
+          and site-specific data.
         """)
 
         st.caption(
-            "All internal calculations use SI units: "
-            "metres, seconds and metres per second."
+            "All internal calculations use SI units."
         )
 
+    # --------------------------------------------------
+    # VALIDATE INPUTS
+    # --------------------------------------------------
 
-# --------------------------------------------------
-# CALCULATIONS
-# --------------------------------------------------
+    if U <= 0 or fetch_m <= 0:
 
-if U <= 0 or fetch_m <= 0:
+        st.warning(
+            "Enter a wind speed and fetch "
+            "greater than zero."
+        )
 
-    st.warning(
-        "Enter a wind speed and fetch greater than zero."
-    )
+        return
 
-else:
+    # --------------------------------------------------
+    # CALCULATE SINGLE REFERENCE FACTOR
+    # --------------------------------------------------
 
-    result = calculate_wave_conditions(
+    reference = make_reference(
+
         U,
+
         fetch_m,
+
         duration_hours,
+
         depth_m,
-        current_ms
+
+        current_ms,
+
+        reference_mode
     )
 
-    hs_f = result["hs_f"]
-    hs_d = result["hs_d"]
-    hs_b = result["hs_b"]
+    # --------------------------------------------------
+    # CALCULATE SELECTED WAVE CONDITIONS
+    # --------------------------------------------------
 
-    ts_f = result["ts_f"]
-    ts_d = result["ts_d"]
+    r = calculate_waves(
 
-    hs = result["hs"]
-    ts = result["ts"]
+        U,
 
-    hs_potential = result["hs_potential"]
+        fetch_m,
 
-    hs_no_current = result["hs_no_current"]
+        duration_hours,
 
-    hs_current_potential = result[
-        "hs_current_potential"
-    ]
+        depth_m,
 
-    fetch_duration_m = result[
-        "fetch_duration_m"
-    ]
+        current_ms,
 
-    limiting_condition = result[
-        "limiting_condition"
-    ]
+        reference
+    )
 
-    change_percent = result[
-        "change_percent"
-    ]
+    wc = r["wc"]
 
-    steepness = result["steepness"]
+    hs = r["hs"]
 
-    current_result = result[
-        "current_result"
-    ]
+    # --------------------------------------------------
+    # NUMBER FORMATTING
+    # --------------------------------------------------
 
-    Kc = current_result["factor"]
+    def fmt(
+        x,
+        digits=2,
+        unit=""
+    ):
 
-    wavelength_no_current = current_result[
-        "wavelength_no_current"
-    ]
+        if x is None:
 
-    wavelength_current = current_result[
-        "wavelength_current"
-    ]
+            return "Unavailable"
 
-    intrinsic_period = current_result[
-        "intrinsic_period"
-    ]
-
-    group_velocity_ground = current_result[
-        "group_velocity_ground"
-    ]
-
-    current_status = current_result[
-        "status"
-    ]
+        return f"{x:.{digits}f}{unit}"
 
     # --------------------------------------------------
     # RESULTS
@@ -1278,212 +1656,374 @@ else:
 
     st.header("Results")
 
-    if current_result["blocked"]:
+    # Reference blocking warning.
+
+    if reference.wave.status in (
+
+        "Wave blocking",
+
+        "Near wave blocking"
+    ):
 
         st.warning(
-            "⚠️ Wave blocking predicted. "
-            "No propagating incident-wave solution "
-            "exists for the selected representative period. "
-            "The actual wave height is not estimated "
-            "by this model."
+
+            "Reference wave conditions are blocked "
+            "or near blocking. "
+
+            "No reliable fixed amplification factor "
+            "can be calculated. "
+
+            "Original depth-limited values are retained "
+            "where the depth-bypass rule applies."
         )
 
-    elif current_result["near_blocking"]:
+    # Local wave blocking diagnostic.
+
+    if wc.status == "Wave blocking":
 
         st.warning(
-            "⚠️ Near wave blocking. "
-            "Linear amplification may be unreliable "
-            "because of wave breaking and reflection."
+
+            "The selected wave period is blocked "
+            "in the linear propagation model. "
+
+            "Any fixed-factor or depth-bypass wave "
+            "height shown is a screening approximation, "
+            "not a valid propagating-wave prediction. "
+
+            "Wave blocking does not mean calm water."
         )
+
+    elif wc.status == "Near wave blocking":
+
+        st.warning(
+
+            "Selected wave conditions are close "
+            "to wave blocking. "
+
+            "Current-induced breaking and reflection "
+            "are not explicitly modelled."
+        )
+
+    if (
+
+        reference.factor is not None
+
+        and reference.factor < 1
+
+        and r["hs_potential"] >= r["hs_b"]
+    ):
+
+        st.caption(
+
+            "Following-current reduction was bypassed "
+            "because the original wave is already "
+            "depth limited."
+        )
+
+    # --------------------------------------------------
+    # MAIN RESULT METRICS
+    # --------------------------------------------------
 
     r1, r2, r3 = st.columns(3)
 
     r1.metric(
+
         "Final significant wave height",
-        format_value(hs, 2, " m"),
+
+        fmt(hs, 2, " m"),
+
         delta=(
+
             None
-            if change_percent is None
-            else f"{change_percent:+.1f}% vs no current"
+
+            if r["change"] is None
+
+            else f'{r["change"]:+.1f}% vs no current'
         ),
+
         delta_color="off"
     )
 
     r2.metric(
+
         "Final significant wave period",
-        f"{ts:.2f} s"
+
+        fmt(r["ts"], 2, " s")
     )
 
     r3.metric(
+
         "Controlling limitation",
-        limiting_condition
+
+        r["limiting"]
     )
 
     r4, r5, r6 = st.columns(3)
 
     r4.metric(
+
         "Final Hs without current",
-        f"{hs_no_current:.2f} m"
+
+        fmt(
+            r["hs_no_current"],
+            2,
+            " m"
+        )
     )
 
     r5.metric(
-        "Current amplification factor",
-        format_value(Kc, 3, "×")
+
+        "Fixed reference factor",
+
+        fmt(
+            reference.factor,
+            3,
+            "×"
+        )
     )
 
     r6.metric(
-        "Current interaction",
-        current_status
+
+        "Applied amplification factor",
+
+        fmt(
+            r["applied_factor"],
+            3,
+            "×"
+        )
     )
 
     # --------------------------------------------------
-    # AMPLIFICATION RESULTS
+    # REFERENCE WAVE CONDITIONS
     # --------------------------------------------------
 
-    st.subheader("Wave-current amplification")
+    st.subheader(
+        "Reference amplification conditions"
+    )
 
-    if Kc is not None:
+    st.write(
 
-        amplification_percent = (
-            (Kc - 1.0) * 100.0
-        )
+        f"Reference method: "
 
-        st.write(
-            f"Theoretical wave height change "
-            f"before depth limitation: "
-            f"**{amplification_percent:+.1f}%**"
-        )
+        f"**{reference.mode}**"
+    )
 
-    else:
+    st.write(
 
-        amplification_percent = None
+        f"Reference Hs before depth limitation: "
 
-        st.write(
-            "Theoretical amplification: "
-            "**Unavailable due to wave blocking**"
-        )
+        f"**{reference.height:.2f} m**"
+    )
 
-    if change_percent is not None:
+    st.write(
 
-        st.write(
-            f"Actual wave height change "
-            f"after depth limitation: "
-            f"**{change_percent:+.1f}%**"
-        )
+        f"Reference wave period: "
+
+        f"**{reference.period:.2f} s**"
+    )
+
+    st.write(
+
+        f"Reference current status: "
+
+        f"**{reference.wave.status}**"
+    )
+
+    st.caption(
+
+        f"Selected-period diagnostic: "
+
+        f"{wc.status}"
+    )
 
     # --------------------------------------------------
     # WAVE HEIGHT LIMITATIONS
     # --------------------------------------------------
 
-    st.subheader("Wave height limitations")
+    st.subheader(
+        "Wave height limitations"
+    )
 
-    result_data = {
-        "Condition": [
+    height_rows = [
+
+        (
             "Fetch limited",
+            r["hs_f"]
+        ),
+
+        (
             "Duration limited",
+            r["hs_d"]
+        ),
+
+        (
             "SMB potential before depth and current",
-            "Current-modified potential",
-            "Depth limited",
+            r["hs_potential"]
+        ),
+
+        (
+            "Potential after fixed correction or depth bypass",
+            r["hs_current_potential"]
+        ),
+
+        (
+            "Depth limit",
+            r["hs_b"]
+        ),
+
+        (
             "Final Hs without current",
-            "Final Hs including current"
+            r["hs_no_current"]
+        ),
+
+        (
+            "Final Hs including current",
+            hs
+        )
+    ]
+
+    st.table({
+
+        "Condition": [
+
+            item[0]
+
+            for item in height_rows
         ],
 
         "Significant wave height (m)": [
-            format_value(hs_f, 3),
-            format_value(hs_d, 3),
-            format_value(hs_potential, 3),
-            format_value(hs_current_potential, 3),
-            format_value(hs_b, 3),
-            format_value(hs_no_current, 3),
-            format_value(hs, 3)
+
+            fmt(item[1], 3)
+
+            for item in height_rows
         ]
-    }
-
-    st.table(result_data)
+    })
 
     # --------------------------------------------------
-    # WAVE PERIOD
+    # WAVE PERIOD, WAVELENGTH AND STEEPNESS
     # --------------------------------------------------
 
-    st.subheader("Wave period")
+    st.subheader(
 
-    st.write(
-        f"Fetch-limited period: "
-        f"**{ts_f:.2f} s**"
+        "Wave period, wavelength and steepness"
     )
 
-    st.write(
-        f"Duration-limited period: "
-        f"**{ts_d:.2f} s**"
-    )
+    st.table({
 
-    st.write(
-        f"Absolute significant wave period: "
-        f"**{ts:.2f} s**"
-    )
-
-    st.write(
-        f"Intrinsic period with current: "
-        f"**{format_value(intrinsic_period, 2, ' s')}**"
-    )
-
-    st.write(
-        f"Equivalent duration fetch: "
-        f"**{fetch_duration_m / 1000:.2f} km**"
-    )
-
-    # --------------------------------------------------
-    # WAVELENGTH AND STEEPNESS
-    # --------------------------------------------------
-
-    st.subheader("Wavelength and wave steepness")
-
-    wave_data = {
         "Parameter": [
+
+            "Fetch-limited period (s)",
+
+            "Duration-limited period (s)",
+
+            "Absolute period (s)",
+
+            "Intrinsic period with current (s)",
+
             "Wavelength without current (m)",
+
             "Wavelength with current (m)",
+
             "Ground-relative group velocity (m/s)",
-            "Final wave steepness Hs/L"
+
+            "Final wave steepness Hs/L",
+
+            "Equivalent duration fetch (km)"
         ],
 
         "Value": [
-            format_value(wavelength_no_current, 2),
-            format_value(wavelength_current, 2),
-            format_value(group_velocity_ground, 3),
-            format_value(steepness, 4)
+
+            fmt(r["ts_f"]),
+
+            fmt(r["ts_d"]),
+
+            fmt(r["ts"]),
+
+            fmt(wc.intrinsic_period),
+
+            fmt(wc.wavelength_0),
+
+            fmt(wc.wavelength),
+
+            fmt(
+                wc.group_speed_ground,
+                3
+            ),
+
+            fmt(
+                r["steepness"],
+                4
+            ),
+
+            fmt(
+                r["fetch_d"] / KM_TO_M
+            )
         ]
-    }
+    })
 
-    st.table(wave_data)
+    # --------------------------------------------------
+    # PERCENTAGE AMPLIFICATION
+    # --------------------------------------------------
 
-    # ----------------------------------------------
-    # Additional steepness screening
-    # ----------------------------------------------
+    if reference.factor is not None:
 
-    if (
-        steepness is not None
-        and wavelength_current is not None
-    ):
+        amplification_percent = (
 
-        k_current = (
+            reference.factor - 1.0
+
+        ) * 100.0
+
+        st.write(
+
+            f"Fixed reference amplification: "
+
+            f"**{amplification_percent:+.1f}%**"
+        )
+
+    if r["change"] is not None:
+
+        st.write(
+
+            f"Actual change after depth limitation: "
+
+            f"**{r['change']:+.1f}%**"
+        )
+
+    # --------------------------------------------------
+    # WAVE STEEPNESS WARNING
+    # --------------------------------------------------
+
+    if r["steepness"] is not None:
+
+        kh = (
+
             2.0 * math.pi
-            / wavelength_current
+
+            * depth_m
+
+            / wc.wavelength
         )
 
         miche_limit = (
+
             0.142
-            * math.tanh(k_current * depth_m)
+
+            * math.tanh(kh)
         )
 
-        if steepness >= miche_limit:
+        if r["steepness"] >= miche_limit:
 
             st.warning(
-                "⚠️ Estimated wave steepness meets or "
-                "exceeds a Miche-type regular-wave "
+
+                "Estimated Hs/wavelength reaches "
+                "or exceeds a Miche-type regular-wave "
                 "steepness limit. "
-                "The linear wave height estimate may "
-                "be physically unreliable. "
-                "This check is diagnostic only."
+
+                "This indicates that the estimate "
+                "may be physically questionable. "
+
+                "A separate breaking correction "
+                "has not been applied."
             )
 
     # --------------------------------------------------
@@ -1491,254 +2031,369 @@ else:
     # --------------------------------------------------
 
     st.header(
+
         "Significant wave height versus wind duration"
     )
 
-    # X-axis ends exactly one hour after
-    # entered duration.
+    # X-axis ends one hour after entered duration.
 
     max_duration = duration_hours + 1.0
 
     duration_range = np.unique(
+
         np.append(
+
             np.linspace(
+
                 0.0,
+
                 max_duration,
+
                 400
             ),
+
             duration_hours
         )
     )
 
-    # Calculate full wave conditions for
-    # every duration.
+    # --------------------------------------------------
+    # IMPORTANT:
+    #
+    # The SAME reference amplification factor
+    # is passed into every calculation.
+    #
+    # It is NOT recalculated for each duration.
+    # --------------------------------------------------
 
-    curve_results = [
+    results = [
 
-        calculate_wave_conditions(
+        calculate_waves(
+
             U,
+
             fetch_m,
+
             t,
+
             depth_m,
-            current_ms
+
+            current_ms,
+
+            reference,
+
+            local_diagnostics=False
         )
 
         for t in duration_range
     ]
 
-    # Duration-limited Hs for every duration
+    # ----------------------------------------------
+    # Duration-limited curve
+    # ----------------------------------------------
 
     hs_duration_curve = np.array([
 
-        r["hs_d"]
+        a["hs_d"]
 
-        for r in curve_results
+        for a in results
     ])
 
+    # ----------------------------------------------
     # Fetch limit
+    # ----------------------------------------------
 
     hs_fetch_line = np.full(
+
         len(duration_range),
-        hs_f
+
+        r["hs_f"]
     )
 
+    # ----------------------------------------------
     # Depth limit
+    # ----------------------------------------------
 
     hs_depth_line = np.full(
+
         len(duration_range),
-        hs_b
+
+        r["hs_b"]
     )
 
-    # Final constrained Hs without current
+    # ----------------------------------------------
+    # Final Hs without current
+    # ----------------------------------------------
 
-    hs_no_current_curve = np.array([
+    hs_without_curve = np.array([
 
-        r["hs_no_current"]
+        a["hs_no_current"]
 
-        for r in curve_results
+        for a in results
     ])
 
-    # Final constrained Hs including current.
-    # NaN creates gaps where wave blocking occurs.
+    # ----------------------------------------------
+    # Final Hs including fixed amplification
+    # ----------------------------------------------
 
     hs_final_curve = np.array([
 
-        np.nan
-        if r["hs"] is None
-        else r["hs"]
+        float("nan")
 
-        for r in curve_results
+        if a["hs"] is None
+
+        else a["hs"]
+
+        for a in results
     ])
 
-    # Identify wave blocking regions
-
-    blocking_curve = np.array([
-
-        r["current_result"]["blocked"]
-
-        for r in curve_results
-    ])
-
-    # Selected-duration marker
+    # ----------------------------------------------
+    # Selected-duration result
+    # ----------------------------------------------
 
     selected_hs = hs_final_at_duration(
+
         U,
+
         fetch_m,
+
         duration_hours,
+
         depth_m,
-        current_ms
+
+        current_ms,
+
+        reference
     )
 
-    # Ensure marker matches headline result
+    # Ensure marker matches headline result.
 
-    if hs is not None:
+    assert (
 
-        assert selected_hs is not None
+        selected_hs is None
 
-        assert abs(selected_hs - hs) < 1e-9
+        and hs is None
 
-    else:
+    ) or (
 
-        assert selected_hs is None
+        selected_hs is not None
+
+        and hs is not None
+
+        and abs(selected_hs - hs) < 1e-9
+    )
 
     # ----------------------------------------------
     # Create chart
     # ----------------------------------------------
 
     fig, ax = plt.subplots(
-        figsize=(11, 6)
+
+        figsize=(11, 5)
     )
 
     ax.plot(
+
         duration_range,
+
         hs_duration_curve,
-        linestyle="--",
-        linewidth=1.5,
-        color="grey",
-        label="Duration-only potential"
+
+        "--",
+
+        linewidth=1.4,
+
+        color="#64748b",
+
+        label="SMB duration-only potential"
     )
 
     ax.plot(
+
         duration_range,
+
         hs_fetch_line,
-        linestyle=":",
-        linewidth=1.8,
-        color="green",
-        label="Fetch limit"
+
+        ":",
+
+        linewidth=1.7,
+
+        color="#0f766e",
+
+        label="SMB fetch limit"
     )
 
     ax.plot(
+
         duration_range,
+
         hs_depth_line,
-        linestyle="-.",
-        linewidth=1.8,
-        color="orange",
+
+        "-.",
+
+        linewidth=1.7,
+
+        color="#a16207",
+
         label="Depth limit"
     )
 
-    # Avoid duplicate lines when current is zero.
+    # ----------------------------------------------
+    # Zero-current conditions
+    # ----------------------------------------------
 
-    if abs(current_ms) > 1e-12:
+    if current_ms == 0.0:
 
         ax.plot(
+
             duration_range,
-            hs_no_current_curve,
-            linestyle="--",
-            linewidth=2.2,
-            color="slategray",
-            label="Final Hs without current"
+
+            hs_final_curve,
+
+            color="#0369a1",
+
+            linewidth=2.8,
+
+            label="Final Hs (with / without current)"
         )
 
-        final_label = "Final Hs including current"
+    # ----------------------------------------------
+    # Current conditions
+    # ----------------------------------------------
 
     else:
 
-        final_label = "Final constrained Hs"
+        ax.plot(
 
-    ax.plot(
-        duration_range,
-        hs_final_curve,
-        linewidth=3,
-        color="royalblue",
-        label=final_label
-    )
+            duration_range,
 
-    # Selected duration without current
+            hs_without_curve,
 
-    if abs(current_ms) > 1e-12:
+            "--",
 
-        ax.scatter(
-            duration_hours,
-            hs_no_current,
-            s=65,
-            color="slategray",
-            zorder=5
+            color="#64748b",
+
+            linewidth=2.0,
+
+            label="Final Hs without current"
         )
 
-    # Selected duration including current
+        ax.plot(
+
+            duration_range,
+
+            hs_final_curve,
+
+            color="#0369a1",
+
+            linewidth=2.8,
+
+            label="Final Hs with fixed amplification"
+        )
+
+    # ----------------------------------------------
+    # Selected-duration marker
+    # ----------------------------------------------
 
     if selected_hs is not None:
 
         ax.scatter(
+
             duration_hours,
+
             selected_hs,
-            s=85,
-            color="royalblue",
-            zorder=6,
+
+            s=70,
+
+            color="#0369a1",
+
+            zorder=5,
+
             label="Selected duration: final Hs"
         )
 
-    # Shade wave-blocking regions.
-
-    if np.any(blocking_curve):
-
-        ax.fill_between(
-            duration_range,
-            0,
-            1,
-            where=blocking_curve,
-            transform=ax.get_xaxis_transform(),
-            color="red",
-            alpha=0.12,
-            label="Wave blocking"
-        )
-
     ax.axvline(
+
         duration_hours,
+
         linestyle="--",
+
         linewidth=1,
-        color="black",
-        alpha=0.6
+
+        color="#64748b"
     )
 
+    # ----------------------------------------------
+    # Wave blocking screening regions
+    # ----------------------------------------------
+
+    blocked = np.array([
+
+        a["local_blocked"]
+
+        for a in results
+    ])
+
+    if blocked.any():
+
+        ax.fill_between(
+
+            duration_range,
+
+            0,
+
+            1,
+
+            where=blocked,
+
+            transform=ax.get_xaxis_transform(),
+
+            alpha=0.12,
+
+            color="#b91c1c",
+
+            label="Local wave blocking (screening flag)"
+        )
+
+    # ----------------------------------------------
+    # Chart formatting
+    # ----------------------------------------------
+
     ax.set_xlabel(
+
         "Wind duration (hours)"
     )
 
     ax.set_ylabel(
+
         "Significant wave height Hs (m)"
     )
 
     ax.set_title(
+
         "SMB Significant Wave Height "
         "versus Wind Duration"
     )
 
     ax.set_xlim(
+
         0,
-        duration_hours + 1.0
+
+        max_duration
     )
 
     ax.set_ylim(
+
         bottom=0
     )
 
     ax.grid(
+
         True,
+
         alpha=0.3
     )
 
     ax.legend(
+
         loc="best"
     )
 
@@ -1749,245 +2404,345 @@ else:
     plt.close(fig)
 
     st.caption(
+
+        "The amplification factor remains constant "
+        "throughout the duration curve, except where "
+        "the original wave height is already depth "
+        "limited. "
+
+        "Red shaded regions indicate local periods "
+        "that would be blocked according to linear "
+        "wave propagation theory. "
+
+        "Any wave height shown in these regions "
+        "is a screening estimate and not a valid "
+        "incident-wave transformation. "
+
+        "Curve gaps indicate an unavailable reference "
+        "amplification factor. "
+
         "The x-axis ends one hour after the entered "
-        "wind duration. The current amplification factor "
-        "is recalculated for each duration using the "
-        "corresponding wave period. "
-        "Red shaded regions indicate wave blocking. "
-        "The current-adjusted curve contains gaps where "
-        "the wave height cannot be estimated."
+        "wind duration."
     )
 
+    # Following-current discontinuity warning.
+
+    if (
+
+        reference.factor is not None
+
+        and reference.factor < 1
+
+        and any(
+
+            a["hs_potential"] >= a["hs_b"]
+
+            for a in results
+        )
+
+        and any(
+
+            0 < a["hs_potential"] < a["hs_b"]
+
+            for a in results
+        )
+
+    ):
+
+        st.info(
+
+            "The selected depth-bypass rule may "
+            "produce a discontinuity for following "
+            "currents as current reduction stops "
+            "at the original depth limit."
+        )
 
     # --------------------------------------------------
     # CSV DOWNLOAD
     # --------------------------------------------------
 
-    st.header("Export results")
+    st.header(
+
+        "Export results"
+    )
+
+    rows = [
+
+        (
+            "Wind speed",
+            wind_value,
+            wind_unit
+        ),
+
+        (
+            "Wind speed converted",
+            U,
+            "m/s"
+        ),
+
+        (
+            "Fetch",
+            fetch_value,
+            fetch_unit
+        ),
+
+        (
+            "Fetch converted",
+            fetch_m,
+            "m"
+        ),
+
+        (
+            "Wind duration",
+            duration_hours,
+            "hours"
+        ),
+
+        (
+            "Breaking depth",
+            depth_m,
+            "m"
+        ),
+
+        (
+            "Breaker index",
+            GAMMA_BR,
+            "-"
+        ),
+
+        (
+            "Current speed",
+            current_value,
+            current_unit
+        ),
+
+        (
+            "Current speed converted",
+            current_speed_ms,
+            "m/s"
+        ),
+
+        (
+            "Wave-current angle",
+            angle_deg,
+            "degrees"
+        ),
+
+        (
+            "Along-wave current (negative opposing)",
+            current_ms,
+            "m/s"
+        ),
+
+        (
+            "Selected-period current diagnostic",
+            wc.status,
+            ""
+        ),
+
+        (
+            "Reference mode",
+            reference.mode,
+            ""
+        ),
+
+        (
+            "Reference period",
+            reference.period,
+            "s"
+        ),
+
+        (
+            "Reference uncapped Hs",
+            reference.height,
+            "m"
+        ),
+
+        (
+            "Reference status",
+            reference.wave.status,
+            ""
+        ),
+
+        (
+            "Reference raw linear factor",
+            reference.wave.factor,
+            "-"
+        ),
+
+        (
+            "Local wave blocking",
+            r["local_blocked"],
+            ""
+        ),
+
+        (
+            "Critical blocking period",
+            reference.blocking_period,
+            "s"
+        ),
+
+        (
+            "Fetch-limited Hs",
+            r["hs_f"],
+            "m"
+        ),
+
+        (
+            "Duration-limited Hs",
+            r["hs_d"],
+            "m"
+        ),
+
+        (
+            "Uncapped SMB Hs",
+            r["hs_potential"],
+            "m"
+        ),
+
+        (
+            "Depth-limited Hs",
+            r["hs_b"],
+            "m"
+        ),
+
+        (
+            "Final Hs without current",
+            r["hs_no_current"],
+            "m"
+        ),
+
+        (
+            "Fixed reference factor",
+            reference.factor,
+            "-"
+        ),
+
+        (
+            "Applied current factor",
+            r["applied_factor"],
+            "-"
+        ),
+
+        (
+            "Potential Hs after fixed correction or depth bypass",
+            r["hs_current_potential"],
+            "m"
+        ),
+
+        (
+            "Final Hs",
+            hs,
+            "m"
+        ),
+
+        (
+            "Final Hs change",
+            r["change"],
+            "%"
+        ),
+
+        (
+            "Fetch-limited Ts",
+            r["ts_f"],
+            "s"
+        ),
+
+        (
+            "Duration-limited Ts",
+            r["ts_d"],
+            "s"
+        ),
+
+        (
+            "Final absolute Ts",
+            r["ts"],
+            "s"
+        ),
+
+        (
+            "Intrinsic Ts",
+            wc.intrinsic_period,
+            "s"
+        ),
+
+        (
+            "Wavelength without current",
+            wc.wavelength_0,
+            "m"
+        ),
+
+        (
+            "Wavelength with current",
+            wc.wavelength,
+            "m"
+        ),
+
+        (
+            "Ground-relative group velocity",
+            wc.group_speed_ground,
+            "m/s"
+        ),
+
+        (
+            "Final wave steepness Hs/L",
+            r["steepness"],
+            "-"
+        ),
+
+        (
+            "Equivalent duration fetch",
+            r["fetch_d"],
+            "m"
+        ),
+
+        (
+            "Controlling limitation",
+            r["limiting"],
+            ""
+        )
+    ]
 
     csv_buffer = io.StringIO()
 
     writer = csv.writer(csv_buffer)
 
     writer.writerow([
+
         "Parameter",
+
         "Value",
+
         "Unit"
     ])
 
-    rows = [
-
-        [
-            "Wind speed",
-            wind_value,
-            wind_unit
-        ],
-
-        [
-            "Wind speed converted",
-            U,
-            "m/s"
-        ],
-
-        [
-            "Fetch",
-            fetch_value,
-            fetch_unit
-        ],
-
-        [
-            "Fetch converted",
-            fetch_m,
-            "m"
-        ],
-
-        [
-            "Wind duration",
-            duration_hours,
-            "hours"
-        ],
-
-        [
-            "Breaking depth",
-            depth_m,
-            "m"
-        ],
-
-        [
-            "Breaker index",
-            GAMMA_BR,
-            "-"
-        ],
-
-        [
-            "Current speed",
-            current_value,
-            current_unit
-        ],
-
-        [
-            "Current speed converted",
-            current_speed_ms,
-            "m/s"
-        ],
-
-        [
-            "Wave-current angle",
-            current_angle,
-            "degrees"
-        ],
-
-        [
-            "Along-wave current",
-            current_ms,
-            "m/s"
-        ],
-
-        [
-            "Current status",
-            current_status,
-            ""
-        ],
-
-        [
-            "Current amplification factor",
-            Kc,
-            "-"
-        ],
-
-        [
-            "Theoretical amplification",
-            amplification_percent,
-            "%"
-        ],
-
-        [
-            "Fetch-limited Hs",
-            hs_f,
-            "m"
-        ],
-
-        [
-            "Duration-limited Hs",
-            hs_d,
-            "m"
-        ],
-
-        [
-            "SMB potential Hs",
-            hs_potential,
-            "m"
-        ],
-
-        [
-            "Depth-limited Hs",
-            hs_b,
-            "m"
-        ],
-
-        [
-            "Final Hs without current",
-            hs_no_current,
-            "m"
-        ],
-
-        [
-            "Current-modified Hs before depth limit",
-            hs_current_potential,
-            "m"
-        ],
-
-        [
-            "Final Hs including current",
-            hs,
-            "m"
-        ],
-
-        [
-            "Actual wave height change",
-            change_percent,
-            "%"
-        ],
-
-        [
-            "Fetch-limited Ts",
-            ts_f,
-            "s"
-        ],
-
-        [
-            "Duration-limited Ts",
-            ts_d,
-            "s"
-        ],
-
-        [
-            "Final absolute Ts",
-            ts,
-            "s"
-        ],
-
-        [
-            "Intrinsic period",
-            intrinsic_period,
-            "s"
-        ],
-
-        [
-            "Wavelength without current",
-            wavelength_no_current,
-            "m"
-        ],
-
-        [
-            "Wavelength with current",
-            wavelength_current,
-            "m"
-        ],
-
-        [
-            "Ground-relative group velocity",
-            group_velocity_ground,
-            "m/s"
-        ],
-
-        [
-            "Wave steepness",
-            steepness,
-            "-"
-        ],
-
-        [
-            "Equivalent duration fetch",
-            fetch_duration_m,
-            "m"
-        ],
-
-        [
-            "Wave blocking",
-            current_result["blocked"],
-            ""
-        ],
-
-        [
-            "Controlling limitation",
-            limiting_condition,
-            ""
-        ]
-    ]
-
-    for row in rows:
+    for parameter, value, unit in rows:
 
         writer.writerow([
 
-            "" if value is None else value
+            parameter,
 
-            for value in row
+            "" if value is None else value,
+
+            unit
         ])
 
     st.download_button(
+
         label="Download results as CSV",
+
         data=csv_buffer.getvalue(),
-        file_name="smb_wave_results.csv",
+
+        file_name="smb_wave_fixed_results.csv",
+
         mime="text/csv"
     )
+
+
+# --------------------------------------------------
+# RUN APPLICATION
+# --------------------------------------------------
+
+if __name__ == "__main__":
+
+    main()
