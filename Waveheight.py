@@ -1,4 +1,3 @@
-
 """Wave growth calculator. Run: streamlit run wave_models_app.py
 Tests: python wave_models_app.py --self-test
 Install: pip install streamlit numpy matplotlib
@@ -21,8 +20,13 @@ YV = "Young & Verhagen (1996)"
 MODELS = [SMB, SPM]  # YV is always a separate reference, not a selectable model.
 
 
-def model_wind(model, U10, adjusted=False):
-    return 0.71 * U10**1.23 if model == SPM and adjusted else U10
+def uses_adjusted_wind(model):
+    """Only finite-depth SPM 1984 uses the wind-stress factor Ua."""
+    return model == SPM
+
+
+def model_wind(model, U10):
+    return 0.71 * U10**1.23 if uses_adjusted_wind(model) else U10
 
 
 def coefficients(model, U, d):
@@ -140,7 +144,7 @@ def duration_values(model, U, hours, d):
 
 
 def calculate(model, U10, F, hours, d, H0=0.,
-              breaking_depth=None, adjusted=False):
+              breaking_depth=None):
     if breaking_depth is None:
         breaking_depth = d
     if not all(math.isfinite(x) for x in
@@ -148,9 +152,9 @@ def calculate(model, U10, F, hours, d, H0=0.,
         raise ValueError("Inputs must be finite.")
     if min(U10, F, d, breaking_depth) <= 0 or min(hours, H0) < 0:
         raise ValueError("Positive wind, fetch and depths required; duration and Hs₀ cannot be negative.")
-    U = model_wind(model, U10, adjusted)
+    U = model_wind(model, U10)
     Hf, Tf = fetch_values(model, U, F, d)
-    # Independent fetch-limited reference: use actual U10, never adjusted SPM wind.
+    # Independent fetch-limited reference: always use actual U10, never Ua.
     Hyv, Tyv = fetch_values(YV, U10, F, d)
     Hb = GAMMA*breaking_depth
     if H0 > min(Hf, Hb):
@@ -215,7 +219,7 @@ def duration_label(model):
 
 
 def make_csv(model, U10, wind_value, wind_unit, fetch_value, fetch_unit,
-             F, hours, d, breaking_depth, adjusted, result):
+             F, hours, d, breaking_depth, result):
     period = "Tp" if model == YV else "Ts" if model == SMB else "T (SPM)"
     out = io.StringIO()
     w = csv.writer(out)
@@ -225,7 +229,9 @@ def make_csv(model, U10, wind_value, wind_unit, fetch_value, fetch_unit,
         ("Duration formulation", duration_label(model), ""),
         ("Wind speed", wind_value, wind_unit),
         ("Wind speed converted", U10, "m/s"),
-        ("Adjusted SPM wind", adjusted, ""),
+        ("Adjusted SPM wind", uses_adjusted_wind(model), ""),
+        ("Adjusted model wind enabled", uses_adjusted_wind(model), ""),
+        ("Wind stress factor Ua", 0.71*U10**1.23, "m/s"),
         ("Model wind speed", result["U"], "m/s"),
         ("Fetch", fetch_value, fetch_unit),
         ("Fetch converted", F, "m"),
@@ -257,9 +263,10 @@ def main():
     st.set_page_config(page_title="Wave Growth Calculator", page_icon="🌊", layout="wide")
     st.title("Wave Growth Calculator")
     model = st.selectbox("Wave growth model", MODELS)
-    adjusted = False
     if model == SPM:
-        adjusted = st.checkbox("Use SPM 1984 adjusted wind speed (Ua)", value=True)
+        st.caption("Finite-depth SPM 1984 always uses adjusted wind speed Ua = 0.71 × U10^1.23.")
+    else:
+        st.caption("Original SMB uses unadjusted wind speed U10.")
     st.caption(f"Duration relationship: {duration_label(model)} (automatic)")
     st.caption("Wind inputs are assumed to represent U10. Young & Verhagen is always shown as an independent fetch-limited reference. All growth models are preliminary estimates.")
     c1, c2 = st.columns(2)
@@ -276,6 +283,7 @@ def main():
         fetch_unit = st.selectbox("Fetch units", ["nautical miles", "km"])
         fetch_value = st.number_input(f"Fetch ({fetch_unit})", min_value=0., value=10., step=.5)
         F = fetch_value*(NM if fetch_unit == "nautical miles" else 1000)
+    st.caption(f"Entered U10: {U10:.2f} m/s | Wind stress factor Ua: {0.71*U10**1.23:.2f} m/s | Selected model wind: {model_wind(model,U10):.2f} m/s")
     c3, c4 = st.columns(2)
     hours = c3.number_input("Wind duration (hours)", min_value=0., value=4., step=.5)
     d = c4.number_input("Representative water depth along fetch (m)", min_value=.01, value=3.5, step=.5)
@@ -285,18 +293,20 @@ def main():
     H0 = st.number_input("Starting significant wave height Hs₀ (m)", min_value=0., value=.1, step=.05, format="%.3f") if include_initial else 0.
     with st.expander("Methodology & assumptions"):
         st.markdown(r"""
-*Original SMB (1977):* deep-water fetch curves, with
+*Original SMB (1977):* deep-water fetch curves using unadjusted
+wind speed $U=U_{10}$. The equations use
 $X=gF/U^2$, $H_s=0.283(U^2/g)\tanh(0.0125X^{0.42})$,
 $T_s=7.54(U/g)\tanh(0.077X^{0.25})$.
 
 *Finite-depth SMB (SPM 1984):* uses depth directly in the
-height and period curves. The original adjusted wind speed is
-$U_A=0.71U_{10}^{1.23}$; direct U10 is available for comparison.
+height and period curves. It always uses the original SPM
+wind-stress factor $U=U_A=0.71U_{10}^{1.23}$ for height, period,
+duration and initial-height inversion.
 
 *Young & Verhagen (1996):* an independent finite-depth, fetch-limited
 reference, always displayed as a horizontal Hs line. It uses the entered
 U10, effective fetch and representative depth along the fetch,
-even when SPM uses adjusted wind. It is not a selectable model.
+regardless of the adjusted wind used by finite-depth SPM. It is not a selectable model.
 Its reference height is not duration-limited, is not modified by the
 starting Hs or the separate breaker cap, and does not enter the final
 SMB minimum calculation. Its associated period is peak period Tp, not Ts.
@@ -325,7 +335,7 @@ All curves use the form below with model-specific coefficients.
         st.markdown("The breaker cap is an additional assumption. No shoaling, refraction, diffraction, incoming swell, or wave decay is simulated. The growth depth should represent the fetch, not simply the local depth. Period is limited by fetch and duration, not transformed by the breaker cap. Constant wind and effective fetch are assumed.")
         st.markdown("References: SPM (1977), SPM (1984), equations 3-39 to 3-41; Young & Verhagen (1996), DOI 10.1016/S0378-3839(96)00006-3.")
     try:
-        r = calculate(model, U10, F, hours, d, H0, breaking_depth, adjusted)
+        r = calculate(model, U10, F, hours, d, H0, breaking_depth)
     except (ValueError, OverflowError) as e:
         st.warning(str(e))
         return
@@ -355,7 +365,7 @@ All curves use the form below with model-specific coefficients.
     plt.close(fig)
     st.caption("Elapsed time starts at zero and ends one hour beyond the selected duration. The purple dashed Young & Verhagen reference is constant for the entered wind, fetch and growth depth.")
     st.download_button("Download results as CSV",
-        data=make_csv(model,U10,wind_value,wind_unit,fetch_value,fetch_unit,F,hours,d,breaking_depth,adjusted,r),
+        data=make_csv(model,U10,wind_value,wind_unit,fetch_value,fetch_unit,F,hours,d,breaking_depth,r),
         file_name="wave_model_results.csv", mime="text/csv")
 
 
@@ -369,55 +379,68 @@ def self_test():
         H, _ = fetch_values(model,9.010303,14400,3.5)
         assert math.isclose(H,value,rel_tol=1e-10)
     assert MODELS == [SMB, SPM]
+    # Wind-speed treatment is fixed by model.
+    u10 = 9.01
+    ua = .71*u10**1.23
+    assert model_wind(SMB, u10) == u10
+    assert model_wind(YV, u10) == u10
+    assert model_wind(SPM, u10) == ua
+    for model, wind in ((SMB,u10),(SPM,ua)):
+        r = calculate(model,u10,14400,1,3.5,.04)
+        assert r["U"] == wind
+        assert math.isclose(r["Hf"], fetch_values(model,wind,14400,3.5)[0])
+        assert math.isclose(r["t0"], initial_duration(model,wind,.04,3.5))
+        assert math.isclose(r["Hd"], duration_values(model,wind,1+r["t0"],3.5)[1])
     # Fixed duration relationships: independent reference examples.
     assert math.isclose(minimum_duration(SMB,9.01,14400,3.5), 2.1442133425197736, rel_tol=1e-10)
     assert math.isclose(minimum_duration(SPM,9.01,14400,3.5), 1.5141206743732352, rel_tol=1e-10)
     assert math.isclose(minimum_duration(SPM,9.01,14400,10), 1.827176897217694, rel_tol=1e-10)
-    assert math.isclose(calculate(SPM,9.01,14400,1,3.5)["H"], .3390930098762149, rel_tol=1e-10)
+    assert math.isclose(calculate(SPM,9.01,14400,1,3.5)["H"], .41529872436306026, rel_tol=1e-10)
     for model in [*MODELS, YV]:
-        for adjusted in ([False,True] if model == SPM else [False]):
-            U = model_wind(model,9.01,adjusted)
-            H,T = fetch_values(model,U,14400,3.5)
-            for F in (100.,14400.,50000.):
-                dur = minimum_duration(model,U,F,3.5)
-                back = equivalent_fetch(model,U,dur,3.5)
-                assert math.isclose(back,F,rel_tol=1e-9)
-            for fraction in (.01,.2,.9):
-                H0=H*fraction
-                r=calculate(model,9.01,14400,0,3.5,H0,adjusted=adjusted)
-                assert math.isclose(r["H"],H0,rel_tol=1e-9)
-            r=calculate(model,9.01,14400,5.333333,3.5,.04,adjusted=adjusted)
-            t,hd,hf,hb,h=chart_data(model,5.333333,3.5,r)
-            assert math.isclose(h[0],.04,abs_tol=1e-10)
-            assert np.all(h<=hf) and np.all(h<=hb)
-            assert np.all(np.diff(h)>=-1e-10)
-            assert t[-1]==6.333333
-            fig=make_chart(model,5.333333,3.5,r)
-            fig.canvas.draw()
-            yv_expected = fetch_values(YV, 9.01, 14400, 3.5)[0]
-            assert math.isclose(r["Hyv"], yv_expected, rel_tol=1e-12)
-            reference = [line for line in fig.axes[0].lines
-                         if line.get_label().startswith("Young & Verhagen fetch Hs")]
-            assert len(reference) == 1
-            assert np.allclose(reference[0].get_ydata(), yv_expected)
-            assert np.allclose(reference[0].get_xdata(), [0, 1])  # axes fraction
-            assert math.isclose(r["H"], min(r["Hf"], r["Hd"], r["Hb"]))
-            other = calculate(model,9.01,14400,0,3.5,0,
-                              breaking_depth=.1,adjusted=adjusted)
-            assert other["Hyv"] == r["Hyv"]
-            assert other["H"] == 0
-            plt.close(fig)
-            data=make_csv(model,9.01,9.01,"m/s",14.4,"km",14400,5.333333,3.5,3.5,adjusted,r)
-            assert model in data and "Final Hs" in data
-            rows = {row[0]: row[1] for row in csv.reader(io.StringIO(data))}
-            assert rows["Duration formulation"] == duration_label(model)
-            assert float(rows["Young & Verhagen fetch-limited Hs (reference only)"]) == yv_expected
-            assert float(rows["Young & Verhagen fetch-limited Tp (reference only)"]) == r["Tyv"]
-            try:
-                calculate(model,9.01,14400,4,3.5,100)
-                raise AssertionError("Invalid initial height accepted.")
-            except ValueError:
-                pass
+        U = model_wind(model,9.01)
+        H,T = fetch_values(model,U,14400,3.5)
+        for F in (100.,14400.,50000.):
+            dur = minimum_duration(model,U,F,3.5)
+            back = equivalent_fetch(model,U,dur,3.5)
+            assert math.isclose(back,F,rel_tol=1e-9)
+        for fraction in (.01,.2,.9):
+            H0=H*fraction
+            r=calculate(model,9.01,14400,0,3.5,H0)
+            assert math.isclose(r["H"],H0,rel_tol=1e-9)
+        r=calculate(model,9.01,14400,5.333333,3.5,.04)
+        t,hd,hf,hb,h=chart_data(model,5.333333,3.5,r)
+        assert math.isclose(h[0],.04,abs_tol=1e-10)
+        assert np.all(h<=hf) and np.all(h<=hb)
+        assert np.all(np.diff(h)>=-1e-10)
+        assert t[-1]==6.333333
+        fig=make_chart(model,5.333333,3.5,r)
+        fig.canvas.draw()
+        yv_expected = fetch_values(YV, 9.01, 14400, 3.5)[0]
+        assert math.isclose(r["Hyv"], yv_expected, rel_tol=1e-12)
+        reference = [line for line in fig.axes[0].lines
+                     if line.get_label().startswith("Young & Verhagen fetch Hs")]
+        assert len(reference) == 1
+        assert np.allclose(reference[0].get_ydata(), yv_expected)
+        assert np.allclose(reference[0].get_xdata(), [0, 1])  # axes fraction
+        assert math.isclose(r["H"], min(r["Hf"], r["Hd"], r["Hb"]))
+        other = calculate(model,9.01,14400,0,3.5,0,
+                          breaking_depth=.1)
+        assert other["Hyv"] == r["Hyv"]
+        assert other["H"] == 0
+        plt.close(fig)
+        data=make_csv(model,9.01,9.01,"m/s",14.4,"km",14400,5.333333,3.5,3.5,r)
+        assert model in data and "Final Hs" in data
+        rows = {row[0]: row[1] for row in csv.reader(io.StringIO(data))}
+        assert rows["Duration formulation"] == duration_label(model)
+        assert rows["Adjusted model wind enabled"] == str(uses_adjusted_wind(model))
+        assert math.isclose(float(rows["Model wind speed"]), U)
+        assert float(rows["Young & Verhagen fetch-limited Hs (reference only)"]) == yv_expected
+        assert float(rows["Young & Verhagen fetch-limited Tp (reference only)"]) == r["Tyv"]
+        try:
+            calculate(model,9.01,14400,4,3.5,100)
+            raise AssertionError("Invalid initial height accepted.")
+        except ValueError:
+            pass
     assert math.isinf(equivalent_fetch(SPM,9.01,100,3.5))
     assert fetch_values(YV,9.01,0,3.5)==(0,0)
     # Independent Young & Verhagen energy / frequency formulation.
