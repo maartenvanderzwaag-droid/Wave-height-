@@ -1,483 +1,1586 @@
 
-import streamlit as st
-import numpy as np
-import matplotlib.pyplot as plt
 import csv
 import io
 import math
+import sys
+import numpy as np
 
 # --------------------------------------------------
-# CONSTANTS
+# CONSTANTS AND MODEL SELECTION
 # --------------------------------------------------
 
 G = 9.81
-KNOT_TO_MS = 0.514444
-NM_TO_M = 1852.0
-KM_TO_M = 1000.0
+GAMMA = 0.55
+KNOT = 0.514444
+NM = 1852.0
 
-GAMMA_BR = 0.55
+BEAUFORT = [
+    0, 0.9, 2.45, 4.4, 6.7, 9.35, 12.3,
+    15.5, 18.95, 22.6, 26.45, 30.55, 33.5
+]
 
-BEAUFORT_MS = {
-    0: 0.0,
-    1: 0.9,
-    2: 2.45,
-    3: 4.4,
-    4: 6.7,
-    5: 9.35,
-    6: 12.3,
-    7: 15.5,
-    8: 18.95,
-    9: 22.6,
-    10: 26.45,
-    11: 30.55,
-    12: 33.5
-}
+SMB = "Original SMB (1977)"
+SPM = "Finite-depth SMB (SPM 1984)"
+YV = "Young & Verhagen (1996)"
 
-# --------------------------------------------------
-# SMB FETCH-LIMITED EQUATIONS
-# --------------------------------------------------
-
-def hs_fetch(U, F):
-    """Fetch-limited significant wave height in metres."""
-
-    if U <= 0 or F <= 0:
-        return 0.0
-
-    X = G * F / U**2
-
-    return (
-        (U**2 / G)
-        * 0.283
-        * np.tanh(0.0125 * X**0.42)
-    )
-
-
-def ts_fetch(U, F):
-    """Fetch-limited significant wave period in seconds."""
-
-    if U <= 0 or F <= 0:
-        return 0.0
-
-    X = G * F / U**2
-
-    return (
-        (U / G)
-        * 7.54
-        * np.tanh(0.077 * X**0.25)
-    )
+MODELS = [SMB, SPM, YV]
 
 
 # --------------------------------------------------
-# SMB DURATION-LIMITED EQUATIONS
+# WIND SPEED ADJUSTMENT
 # --------------------------------------------------
 
-def minimum_duration_hours(U, log_X):
+def model_wind(model, U10, adjusted=False):
+
+    if model == SPM and adjusted:
+
+        return 0.71 * U10**1.23
+
+    return U10
+
+
+# --------------------------------------------------
+# MODEL COEFFICIENTS
+# --------------------------------------------------
+
+def coefficients(model, U, d):
     """
-    Minimum duration in hours for dimensionless fetch.
+    Return model-specific coefficients for wave height
+    and wave period.
 
-    log_X = ln(gF/U²)
+    General equation:
+
+    Y = C * [A * tanh(B * X**p / A)]**q
+
+    X = gF/U²
+    D = gd/U²
+
+    Each coefficient tuple contains:
+    C, A, B, p, q
     """
 
-    if U <= 0:
-        return float("inf")
+    if U <= 0 or d <= 0:
 
-    exponent_term = (
-        0.0161 * log_X**2
-        - 0.3692 * log_X
-        + 2.2024
-    )
-
-    if exponent_term < 0:
-        return float("inf")
-
-    exponent = (
-        math.sqrt(exponent_term)
-        + 0.8798 * log_X
-    )
-
-    try:
-        return (
-            0.00183
-            * (U / G)
-            * math.exp(exponent)
+        raise ValueError(
+            "Wind speed and growth depth must be positive."
         )
-    except OverflowError:
-        return float("inf")
+
+    # ORIGINAL SMB 1977
+
+    if model == SMB:
+
+        return (
+            (
+                0.283 * U**2 / G,
+                1.0,
+                0.0125,
+                0.42,
+                1.0
+            ),
+            (
+                7.54 * U / G,
+                1.0,
+                0.077,
+                0.25,
+                1.0
+            )
+        )
+
+    D = G * d / U**2
+
+    # FINITE-DEPTH SMB 1984
+
+    if model == SPM:
+
+        return (
+            (
+                0.283 * U**2 / G,
+                math.tanh(0.530 * D**0.75),
+                0.00565,
+                0.5,
+                1.0
+            ),
+            (
+                7.54 * U / G,
+                math.tanh(0.833 * D**0.375),
+                0.0379,
+                1.0 / 3.0,
+                1.0
+            )
+        )
+
+    # YOUNG & VERHAGEN 1996
+
+    if model == YV:
+
+        return (
+            (
+                0.241 * U**2 / G,
+                math.tanh(0.493 * D**0.75),
+                0.00313,
+                0.57,
+                0.87
+            ),
+            (
+                7.519 * U / G,
+                math.tanh(0.331 * D**1.01),
+                0.0005215,
+                0.73,
+                0.37
+            )
+        )
+
+    raise ValueError("Unknown wave model.")
 
 
-def equivalent_fetch_from_duration(U, duration_hours):
-    """
-    Invert the SMB duration relationship to calculate
-    equivalent dimensionless fetch.
-    """
+# --------------------------------------------------
+# GENERAL WAVE GROWTH FUNCTION
+# --------------------------------------------------
 
-    if U <= 0 or duration_hours <= 0:
+def curve(X, c):
+
+    scale, A, B, p, q = c
+
+    if X <= 0:
+
         return 0.0
+
+    return (
+        scale
+        * (
+            A * math.tanh(
+                B * X**p / A
+            )
+        )**q
+    )
+
+
+# --------------------------------------------------
+# INVERSE WAVE GROWTH FUNCTION
+# --------------------------------------------------
+
+def inverse_curve(value, c):
+    """
+    Invert the selected wave growth relationship.
+
+    Returns equivalent dimensionless fetch.
+
+    Infinity indicates that the limiting height
+    or period has been reached.
+    """
+
+    scale, A, B, p, q = c
+
+    if value <= 0:
+
+        return 0.0
+
+    maximum = scale * A**q
+
+    if value >= maximum:
+
+        return math.inf
+
+    ratio = (
+        (value / scale)**(1.0 / q)
+        / A
+    )
+
+    if ratio >= 1.0:
+
+        return math.inf
+
+    return (
+        A * math.atanh(ratio) / B
+    )**(1.0 / p)
+
+
+# --------------------------------------------------
+# FETCH-LIMITED WAVE HEIGHT AND PERIOD
+# --------------------------------------------------
+
+def fetch_values(model, U, F, d):
+
+    if U <= 0 or F <= 0:
+
+        return 0.0, 0.0
+
+    ch, ct = coefficients(
+        model,
+        U,
+        d
+    )
+
+    X = G * F / U**2
+
+    Hs = curve(X, ch)
+    T = curve(X, ct)
+
+    return Hs, T
+
+
+# --------------------------------------------------
+# ORIGINAL SMB DURATION RELATIONSHIP
+# --------------------------------------------------
+
+def log_smb_duration(U, L):
+    """
+    Logarithm of original SMB minimum duration,
+    expressed in hours.
+
+    L = ln(gF/U²)
+    """
+
+    return (
+
+        math.log(0.00183 * U / G)
+
+        + math.sqrt(
+            0.0161 * L**2
+            - 0.3692 * L
+            + 2.2024
+        )
+
+        + 0.8798 * L
+
+    )
+
+
+# --------------------------------------------------
+# MINIMUM WIND DURATION
+# --------------------------------------------------
+
+def minimum_duration(
+    model,
+    U,
+    F,
+    d,
+    native_spm=True
+):
+    """
+    Minimum wind duration in hours.
+
+    Original SMB:
+        Original SMB duration equation.
+
+    Finite-depth SMB:
+        Native SPM 1984 duration equation, or
+        original SMB duration equation as a proxy.
+
+    Young & Verhagen:
+        Original SMB duration equation as a proxy.
+    """
+
+    if F <= 0:
+
+        return 0.0
+
+    # Native SPM 1984 duration equation.
+    # Convert seconds to hours.
+
+    if model == SPM and native_spm:
+
+        _, T = fetch_values(
+            model,
+            U,
+            F,
+            d
+        )
+
+        return (
+
+            537
+
+            * (U / G)
+
+            * (G * T / U)**(7.0 / 3.0)
+
+            / 3600.0
+
+        )
+
+    # Original SMB duration equation.
+
+    if math.isinf(F):
+
+        return math.inf
+
+    X = G * F / U**2
+
+    return math.exp(
+        log_smb_duration(
+            U,
+            math.log(X)
+        )
+    )
+
+
+# --------------------------------------------------
+# EQUIVALENT FETCH FROM WIND DURATION
+# --------------------------------------------------
+
+def equivalent_fetch(
+    model,
+    U,
+    hours,
+    d,
+    native_spm=True
+):
+    """
+    Returns equivalent fetch in metres.
+
+    Infinity means that the native SPM duration
+    relationship has reached its asymptotic limit.
+    """
+
+    if hours <= 0:
+
+        return 0.0
+
+    # Native SPM 1984 inversion.
+
+    if model == SPM and native_spm:
+
+        _, ct = coefficients(
+            model,
+            U,
+            d
+        )
+
+        T = (
+
+            U / G
+
+            * (
+                hours * 3600.0 * G
+                / (537.0 * U)
+            )**(3.0 / 7.0)
+
+        )
+
+        X = inverse_curve(T, ct)
+
+        return X * U**2 / G
+
+    # Original SMB duration inversion.
+
+    target = math.log(hours)
 
     low = -50.0
     high = 50.0
 
-    for _ in range(200):
+    while log_smb_duration(U, low) > target:
+
+        low *= 2.0
+
+    while log_smb_duration(U, high) < target:
+
+        high *= 2.0
+
+    for _ in range(100):
+
         mid = (low + high) / 2.0
 
-        duration_at_mid = minimum_duration_hours(
-            U,
-            mid
-        )
+        if log_smb_duration(U, mid) < target:
 
-        if duration_at_mid < duration_hours:
             low = mid
+
         else:
+
             high = mid
 
-    log_X = (low + high) / 2.0
-
-    return math.exp(log_X)
-
-
-def duration_limited_values(U, duration_hours):
-    """
-    Calculate equivalent fetch, duration-limited Hs
-    and duration-limited Ts.
-    """
-
-    if U <= 0 or duration_hours <= 0:
-        return 0.0, 0.0, 0.0
-
-    dimensionless_fetch = equivalent_fetch_from_duration(
-        U,
-        duration_hours
+    X = math.exp(
+        (low + high) / 2.0
     )
 
-    equivalent_fetch_m = (
-        dimensionless_fetch * U**2 / G
-    )
-
-    hs = hs_fetch(U, equivalent_fetch_m)
-    ts = ts_fetch(U, equivalent_fetch_m)
-
-    return equivalent_fetch_m, hs, ts
+    return X * U**2 / G
 
 
 # --------------------------------------------------
-# DEPTH LIMIT
+# EQUIVALENT INITIAL WIND DURATION
 # --------------------------------------------------
 
-def hs_depth_limited(depth_m):
-    """Depth-limited significant wave height."""
-
-    return GAMMA_BR * max(depth_m, 0.0)
-
-
-# --------------------------------------------------
-# FINAL WAVE HEIGHT
-# --------------------------------------------------
-
-def hs_final_at_duration(
+def initial_duration(
+    model,
     U,
-    fetch_m,
-    duration_hours,
-    depth_m
+    H0,
+    d,
+    native_spm=True
 ):
     """
-    Final Hs is the lowest of:
-    - fetch-limited Hs
-    - duration-limited Hs
-    - depth-limited Hs
+    Convert the starting significant wave height
+    into an equivalent initial wind duration.
     """
 
-    hs_f = hs_fetch(U, fetch_m)
+    if H0 <= 0:
 
-    _, hs_d, _ = duration_limited_values(
+        return 0.0
+
+    ch, _ = coefficients(
+        model,
         U,
-        duration_hours
+        d
     )
 
-    hs_b = hs_depth_limited(depth_m)
+    X = inverse_curve(H0, ch)
 
-    return min(hs_f, hs_d, hs_b)
+    if not math.isfinite(X):
 
+        raise ValueError(
+            "Starting Hs must be below the "
+            "model's limiting wave height."
+        )
 
-# --------------------------------------------------
-# STREAMLIT PAGE
-# --------------------------------------------------
+    F0 = X * U**2 / G
 
-st.set_page_config(
-    page_title="SMB Wave Calculator",
-    page_icon="🌊",
-    layout="wide"
-)
-
-st.title("SMB Wave Height Calculator")
-
-st.write(
-    "Calculate fetch-limited, duration-limited "
-    "and depth-limited significant wave conditions."
-)
-
-st.caption(
-    "Depth limitation uses a fixed significant breaker "
-    "index of 0.55."
-)
-
-# --------------------------------------------------
-# INPUTS
-# --------------------------------------------------
-
-st.header("Input conditions")
-
-col1, col2 = st.columns(2)
-
-with col1:
-
-    wind_unit = st.selectbox(
-        "Wind speed units",
-        ["knots", "Beaufort", "m/s"],
-        index=0
+    return minimum_duration(
+        model,
+        U,
+        F0,
+        d,
+        native_spm
     )
 
-    if wind_unit == "knots":
 
-        wind_value = st.number_input(
-            "Wind speed (knots)",
-            min_value=0.0,
-            value=10.0,
-            step=1.0
+# --------------------------------------------------
+# DURATION-LIMITED WAVE CONDITIONS
+# --------------------------------------------------
+
+def duration_values(
+    model,
+    U,
+    hours,
+    d,
+    native_spm=True
+):
+
+    F = equivalent_fetch(
+        model,
+        U,
+        hours,
+        d,
+        native_spm
+    )
+
+    H, T = fetch_values(
+        model,
+        U,
+        F,
+        d
+    )
+
+    return F, H, T
+
+
+# --------------------------------------------------
+# FINAL WAVE CALCULATIONS
+# --------------------------------------------------
+
+def calculate(
+    model,
+    U10,
+    F,
+    hours,
+    d,
+    H0=0.0,
+    breaking_depth=None,
+    adjusted=False,
+    native_spm=True
+):
+
+    if breaking_depth is None:
+
+        breaking_depth = d
+
+    inputs = (
+        U10,
+        F,
+        hours,
+        d,
+        H0,
+        breaking_depth
+    )
+
+    if not all(
+        math.isfinite(x) for x in inputs
+    ):
+
+        raise ValueError(
+            "All inputs must be finite."
         )
 
-        U = wind_value * KNOT_TO_MS
+    if (
+        min(U10, F, d, breaking_depth) <= 0
+        or min(hours, H0) < 0
+    ):
 
-    elif wind_unit == "Beaufort":
-
-        beaufort_value = st.selectbox(
-            "Beaufort force",
-            list(range(13)),
-            index=6
+        raise ValueError(
+            "Positive wind, fetch and depths required. "
+            "Duration and starting Hs cannot be negative."
         )
 
-        U = BEAUFORT_MS[beaufort_value]
-        wind_value = beaufort_value
+    # Model wind speed.
 
-        st.caption(
-            f"Representative wind speed: {U:.2f} m/s"
+    U = model_wind(
+        model,
+        U10,
+        adjusted
+    )
+
+    # Fetch-limited conditions.
+
+    Hf, Tf = fetch_values(
+        model,
+        U,
+        F,
+        d
+    )
+
+    # Additional breaking-height limit.
+
+    Hb = GAMMA * breaking_depth
+
+    # Validate starting wave height.
+
+    if H0 > min(Hf, Hb):
+
+        raise ValueError(
+            f"Starting Hs exceeds the selected "
+            f"fetch or breaker limit "
+            f"({min(Hf, Hb):.3f} m)."
         )
+
+    # Calculate equivalent initial duration.
+
+    t0 = initial_duration(
+        model,
+        U,
+        H0,
+        d,
+        native_spm
+    )
+
+    # Effective wind duration.
+
+    te = hours + t0
+
+    # Duration-limited conditions.
+
+    Fe, Hd, Td = duration_values(
+        model,
+        U,
+        te,
+        d,
+        native_spm
+    )
+
+    # Final significant wave height.
+
+    H = min(Hf, Hd, Hb)
+
+    # Final wave period.
+
+    T = min(Tf, Td)
+
+    # Determine controlling condition.
+
+    if Hb <= min(Hf, Hd):
+
+        limit = "Depth / breaker limited"
+
+    elif Hd <= Hf:
+
+        limit = "Duration limited"
 
     else:
 
-        wind_value = st.number_input(
-            "Wind speed (m/s)",
+        limit = "Fetch limited"
+
+    return {
+
+        "U": U,
+
+        "Hf": Hf,
+        "Tf": Tf,
+
+        "Hb": Hb,
+
+        "Hd": Hd,
+        "Td": Td,
+
+        "H": H,
+        "T": T,
+
+        "t0": t0,
+        "te": te,
+
+        "Fe": Fe,
+        "H0": H0,
+
+        "limit": limit
+
+    }
+
+
+# --------------------------------------------------
+# CHART DATA
+# --------------------------------------------------
+
+def chart_data(
+    model,
+    hours,
+    d,
+    result,
+    native_spm=True
+):
+
+    # Start at zero and end one hour after
+    # the specified wind duration.
+
+    t = np.unique(
+
+        np.append(
+
+            np.linspace(
+                0.0,
+                hours + 1.0,
+                400
+            ),
+
+            hours
+
+        )
+
+    )
+
+    hd = np.array([
+
+        duration_values(
+            model,
+            result["U"],
+            x + result["t0"],
+            d,
+            native_spm
+        )[1]
+
+        for x in t
+
+    ])
+
+    hf = np.full(
+        t.shape,
+        result["Hf"]
+    )
+
+    hb = np.full(
+        t.shape,
+        result["Hb"]
+    )
+
+    final = np.minimum(
+
+        hd,
+
+        np.minimum(
+            hf,
+            hb
+        )
+
+    )
+
+    return t, hd, hf, hb, final
+
+
+# --------------------------------------------------
+# CREATE WAVE HEIGHT GRAPH
+# --------------------------------------------------
+
+def make_chart(
+    model,
+    hours,
+    d,
+    result,
+    native_spm=True
+):
+
+    import matplotlib.pyplot as plt
+
+    t, hd, hf, hb, final = chart_data(
+        model,
+        hours,
+        d,
+        result,
+        native_spm
+    )
+
+    fig, ax = plt.subplots(
+        figsize=(11, 5)
+    )
+
+    ax.plot(
+
+        t,
+        hd,
+
+        linestyle="--",
+
+        label="Duration-only potential"
+
+    )
+
+    ax.plot(
+
+        t,
+        hf,
+
+        linestyle=":",
+
+        label="Fetch limit"
+
+    )
+
+    ax.plot(
+
+        t,
+        hb,
+
+        linestyle="-.",
+
+        label="Breaker limit"
+
+    )
+
+    ax.plot(
+
+        t,
+        final,
+
+        linewidth=3,
+
+        color="navy",
+
+        label="Final constrained Hs"
+
+    )
+
+    # Comparison without starting waves.
+
+    if result["H0"] > 0:
+
+        zero = [
+
+            min(
+
+                duration_values(
+                    model,
+                    result["U"],
+                    x,
+                    d,
+                    native_spm
+                )[1],
+
+                result["Hf"],
+
+                result["Hb"]
+
+            )
+
+            for x in t
+
+        ]
+
+        ax.plot(
+
+            t,
+            zero,
+
+            linestyle="--",
+
+            color="gray",
+
+            label="Without starting Hs"
+
+        )
+
+        ax.scatter(
+
+            0,
+            result["H0"],
+
+            color="purple",
+
+            marker="D",
+
+            s=65,
+
+            clip_on=False,
+
+            zorder=6,
+
+            label="Starting Hs"
+
+        )
+
+    # Check that selected graph point equals result.
+
+    i = np.where(
+        t == hours
+    )[0][0]
+
+    assert math.isclose(
+
+        final[i],
+
+        result["H"],
+
+        abs_tol=1e-10
+
+    )
+
+    ax.scatter(
+
+        hours,
+        result["H"],
+
+        color="red",
+
+        s=75,
+
+        zorder=7,
+
+        label="Selected Hs"
+
+    )
+
+    ax.axvline(
+
+        hours,
+
+        color="gray",
+
+        linestyle="--",
+
+        alpha=0.5
+
+    )
+
+    ax.set_xlabel(
+        "Elapsed wind duration (hours)"
+    )
+
+    ax.set_ylabel(
+        "Significant wave height (m)"
+    )
+
+    ax.set_title(model)
+
+    ax.set_xlim(
+        0,
+        hours + 1
+    )
+
+    ax.set_ylim(
+        bottom=0
+    )
+
+    ax.grid(
+        alpha=0.25
+    )
+
+    ax.legend(
+        loc="best"
+    )
+
+    fig.tight_layout()
+
+    return fig
+
+
+# --------------------------------------------------
+# DURATION FORMULATION DESCRIPTION
+# --------------------------------------------------
+
+def duration_label(model, native_spm):
+
+    if model == SPM and native_spm:
+
+        return (
+            "SPM 1984 period-based (approximate)"
+        )
+
+    if model == YV or model == SPM:
+
+        return (
+            "Original SMB duration law (proxy)"
+        )
+
+    return "Original SMB duration law"
+
+
+# --------------------------------------------------
+# CSV EXPORT
+# --------------------------------------------------
+
+def make_csv(
+    model,
+    U10,
+    wind_value,
+    wind_unit,
+    fetch_value,
+    fetch_unit,
+    F,
+    hours,
+    d,
+    breaking_depth,
+    adjusted,
+    native_spm,
+    result
+):
+
+    if model == YV:
+
+        period = "Tp"
+
+    elif model == SMB:
+
+        period = "Ts"
+
+    else:
+
+        period = "T (SPM)"
+
+    out = io.StringIO()
+
+    w = csv.writer(out)
+
+    w.writerow([
+        "Parameter",
+        "Value",
+        "Unit"
+    ])
+
+    w.writerows([
+
+        ("Wave model", model, ""),
+
+        (
+            "Duration formulation",
+            duration_label(model, native_spm),
+            ""
+        ),
+
+        (
+            "Wind speed",
+            wind_value,
+            wind_unit
+        ),
+
+        ("Wind speed converted", U10, "m/s"),
+
+        ("Adjusted SPM wind", adjusted, ""),
+
+        (
+            "Model wind speed",
+            result["U"],
+            "m/s"
+        ),
+
+        (
+            "Fetch",
+            fetch_value,
+            fetch_unit
+        ),
+
+        ("Fetch converted", F, "m"),
+
+        ("Water depth along fetch", d, "m"),
+
+        ("Breaking depth", breaking_depth, "m"),
+
+        ("Breaker index", GAMMA, ""),
+
+        ("Wind duration", hours, "h"),
+
+        ("Starting Hs", result["H0"], "m"),
+
+        (
+            "Equivalent initial duration",
+            result["t0"],
+            "h"
+        ),
+
+        (
+            "Effective duration",
+            result["te"],
+            "h"
+        ),
+
+        (
+            "Equivalent duration fetch",
+            result["Fe"]
+            if math.isfinite(result["Fe"])
+            else "Saturated",
+            "m"
+        ),
+
+        ("Fetch-limited Hs", result["Hf"], "m"),
+
+        ("Duration-limited Hs", result["Hd"], "m"),
+
+        ("Depth-limited Hs", result["Hb"], "m"),
+
+        ("Final Hs", result["H"], "m"),
+
+        (
+            f"Fetch-limited {period}",
+            result["Tf"],
+            "s"
+        ),
+
+        (
+            f"Duration-limited {period}",
+            result["Td"],
+            "s"
+        ),
+
+        (
+            f"Final {period}",
+            result["T"],
+            "s"
+        ),
+
+        (
+            "Controlling limitation",
+            result["limit"],
+            ""
+        )
+
+    ])
+
+    return out.getvalue()
+
+
+# --------------------------------------------------
+# STREAMLIT APPLICATION
+# --------------------------------------------------
+
+def main():
+
+    import streamlit as st
+    import matplotlib.pyplot as plt
+
+    st.set_page_config(
+
+        page_title="Wave Growth Calculator",
+
+        page_icon="🌊",
+
+        layout="wide"
+
+    )
+
+    st.title("Wave Growth Calculator")
+
+    st.write(
+        "Calculate significant wave height and wave "
+        "period using three selectable wave growth models."
+    )
+
+    # --------------------------------------------------
+    # MODEL SELECTION
+    # --------------------------------------------------
+
+    st.header("Wave growth model")
+
+    model = st.selectbox(
+
+        "Select calculation model",
+
+        MODELS,
+
+        index=0
+
+    )
+
+    adjusted = False
+
+    native_spm = True
+
+    if model == SPM:
+
+        adjusted = st.checkbox(
+
+            "Use SPM 1984 adjusted wind speed (Ua)",
+
+            value=True
+
+        )
+
+        duration_method = st.selectbox(
+
+            "Duration relationship",
+
+            [
+                "SPM 1984 (native)",
+                "Original SMB (proxy)"
+            ]
+
+        )
+
+        native_spm = (
+            duration_method == "SPM 1984 (native)"
+        )
+
+    if model == YV:
+
+        st.info(
+
+            "Young & Verhagen calculates peak period Tp. "
+            "Duration and starting wave height use the "
+            "original SMB equivalent-fetch relationship "
+            "as a modelling approximation."
+
+        )
+
+    st.caption(
+
+        "Wind inputs are assumed to represent U10. "
+        "All growth models are preliminary estimates."
+
+    )
+
+    # --------------------------------------------------
+    # INPUT CONDITIONS
+    # --------------------------------------------------
+
+    st.header("Input conditions")
+
+    c1, c2 = st.columns(2)
+
+    with c1:
+
+        wind_unit = st.selectbox(
+
+            "Wind speed units",
+
+            ["knots", "Beaufort", "m/s"],
+
+            index=0
+
+        )
+
+        if wind_unit == "Beaufort":
+
+            wind_value = st.selectbox(
+
+                "Beaufort force",
+
+                list(range(13)),
+
+                index=6
+
+            )
+
+            U10 = BEAUFORT[wind_value]
+
+            st.caption(
+
+                f"Representative U10: "
+                f"{U10:.2f} m/s"
+
+            )
+
+        else:
+
+            wind_value = st.number_input(
+
+                f"Wind speed ({wind_unit})",
+
+                min_value=0.0,
+
+                value=10.0,
+
+                step=0.5
+
+            )
+
+            U10 = (
+
+                wind_value * KNOT
+
+                if wind_unit == "knots"
+
+                else wind_value
+
+            )
+
+    with c2:
+
+        fetch_unit = st.selectbox(
+
+            "Fetch units",
+
+            ["nautical miles", "km"],
+
+            index=0
+
+        )
+
+        fetch_value = st.number_input(
+
+            f"Fetch ({fetch_unit})",
+
             min_value=0.0,
+
             value=10.0,
+
             step=0.5
+
         )
 
-        U = wind_value
+        F = fetch_value * (
 
+            NM
 
-with col2:
+            if fetch_unit == "nautical miles"
 
-    fetch_unit = st.selectbox(
-        "Fetch units",
-        ["nautical miles", "km"],
-        index=0
-    )
+            else 1000.0
 
-    if fetch_unit == "nautical miles":
-
-        fetch_value = st.number_input(
-            "Fetch (nautical miles)",
-            min_value=0.0,
-            value=10.0,
-            step=1.0
         )
 
-        fetch_m = fetch_value * NM_TO_M
+    c3, c4 = st.columns(2)
 
-    else:
+    hours = c3.number_input(
 
-        fetch_value = st.number_input(
-            "Fetch (km)",
-            min_value=0.0,
-            value=10.0,
-            step=1.0
-        )
-
-        fetch_m = fetch_value * KM_TO_M
-
-
-col3, col4 = st.columns(2)
-
-with col3:
-
-    duration_hours = st.number_input(
         "Wind duration (hours)",
-        min_value=0.01,
+
+        min_value=0.0,
+
         value=4.0,
-        step=1.0
-    )
 
-with col4:
-
-    depth_m = st.number_input(
-        "Water depth at breaking location (m)",
-        min_value=0.01,
-        value=3.0,
         step=0.5
+
     )
 
+    d = c4.number_input(
 
-# --------------------------------------------------
-# METHODOLOGY INFORMATION BUTTON
-# --------------------------------------------------
+        "Representative water depth along fetch (m)",
 
-if "show_methodology" not in st.session_state:
-    st.session_state.show_methodology = False
+        min_value=0.01,
 
-if st.button("ℹ️ Methodology & assumptions"):
+        value=3.5,
 
-    st.session_state.show_methodology = (
-        not st.session_state.show_methodology
+        step=0.5
+
     )
 
-if st.session_state.show_methodology:
+    # --------------------------------------------------
+    # BREAKING DEPTH
+    # --------------------------------------------------
 
-    with st.container(border=True):
+    same = st.checkbox(
 
-        st.subheader("Calculation methodology")
+        "Use same depth at breaking location",
 
-        st.markdown("""
-        The calculator uses the **Sverdrup–Munk–Bretschneider
-        (SMB) method** to estimate significant wave height (Hs)
-        and significant wave period (Ts).
+        value=True
 
-        Three limitations are considered:
-
-        1. **Fetch limitation:** wave growth restricted by the
-           available distance over which the wind blows.
-
-        2. **Duration limitation:** wave growth restricted by
-           the time for which the wind blows.
-
-        3. **Depth limitation:** wave height restricted by the
-           water depth at the specified breaking location.
-
-        ### Fetch-limited wave height
-
-        \\[
-        H_{s,f}=\\frac{U^2}{g}\\,0.283
-        \\tanh\\left[0.0125\\left(\\frac{gF}{U^2}\\right)^{0.42}\\right]
-        \\]
-
-        ### Fetch-limited wave period
-
-        \\[
-        T_{s,f}=\\frac{U}{g}\\,7.54
-        \\tanh\\left[0.077\\left(\\frac{gF}{U^2}\\right)^{0.25}\\right]
-        \\]
-
-        ### Duration limitation
-
-        The SMB minimum-duration relationship is inverted
-        numerically to determine the equivalent fetch
-        corresponding to the entered wind duration.
-
-        This equivalent fetch is used to calculate the
-        duration-limited Hs and Ts.
-
-        ### Depth limitation
-
-        A fixed significant breaker index of 0.55 is used:
-
-        \\[
-        H_{s,b}=0.55h
-        \\]
-
-        ### Final significant wave height
-
-        The final result is the lowest of the three limits:
-
-        \\[
-        \\boxed{H_s=\\min(H_{s,f},H_{s,d},H_{s,b})}
-        \\]
-
-        ### Final significant wave period
-
-        \\[
-        \\boxed{T_s=\\min(T_{s,f},T_{s,d})}
-        \\]
-
-        ---
-
-        ### Key assumptions
-
-        - Wind speed and direction are constant.
-        - Fetch is represented by an effective straight-line distance.
-        - Wind blows continuously over the specified duration.
-        - The breaker index is fixed at 0.55.
-        - Water depth is represented by the entered breaking depth.
-        - No additional shoaling, refraction or diffraction
-          calculations are included.
-        - Wave period is not separately transformed for
-          shallow-water effects.
-
-        ### Engineering limitations
-
-        This is a preliminary wave estimation tool, not a
-        complete coastal wave-transformation model.
-
-        For detailed engineering design, consider seabed slope,
-        bathymetry, wave transformation, breaking behaviour,
-        wind variability and applicable coastal engineering
-        guidance.
-        """)
-
-        st.caption(
-            "All internal calculations use SI units: metres, "
-            "seconds and metres per second."
-        )
-
-
-# --------------------------------------------------
-# CALCULATIONS
-# --------------------------------------------------
-
-if U <= 0 or fetch_m <= 0:
-
-    st.warning(
-        "Enter a wind speed and fetch greater than zero."
     )
 
-else:
+    if same:
 
-    # Fetch-limited conditions
-    hs_f = hs_fetch(U, fetch_m)
-    ts_f = ts_fetch(U, fetch_m)
-
-    # Duration-limited conditions
-    fetch_duration_m, hs_d, ts_d = duration_limited_values(
-        U,
-        duration_hours
-    )
-
-    # Depth-limited height
-    hs_b = hs_depth_limited(depth_m)
-
-    # Final significant wave height
-    hs = min(hs_f, hs_d, hs_b)
-
-    # Final significant wave period
-    ts = min(ts_f, ts_d)
-
-    # Identify controlling limitation
-    if hs_b <= hs_f and hs_b <= hs_d:
-        limiting_condition = "Depth limited"
-
-    elif hs_d <= hs_f:
-        limiting_condition = "Duration limited"
+        breaking_depth = d
 
     else:
-        limiting_condition = "Fetch limited"
 
+        breaking_depth = st.number_input(
+
+            "Water depth at breaking location (m)",
+
+            min_value=0.01,
+
+            value=3.5,
+
+            step=0.5
+
+        )
+
+    st.caption(
+
+        f"Significant breaker index: {GAMMA:.2f}"
+
+    )
+
+    # --------------------------------------------------
+    # STARTING WAVE HEIGHT
+    # --------------------------------------------------
+
+    st.subheader("Initial wave conditions")
+
+    include_initial = st.checkbox(
+
+        "Include starting wave height",
+
+        value=False
+
+    )
+
+    H0 = 0.0
+
+    if include_initial:
+
+        H0 = st.number_input(
+
+            "Starting significant wave height Hs₀ (m)",
+
+            min_value=0.0,
+
+            value=0.1,
+
+            step=0.05,
+
+            format="%.3f"
+
+        )
+
+    # --------------------------------------------------
+    # METHODOLOGY
+    # --------------------------------------------------
+
+    with st.expander("Methodology & assumptions"):
+
+        st.markdown(r"""
+### Original SMB (1977)
+
+Deep-water wave growth equations:
+
+$$
+H_s =
+0.283\frac{U^2}{g}
+\tanh(0.0125X^{0.42})
+$$
+
+$$
+T_s =
+7.54\frac{U}{g}
+\tanh(0.077X^{0.25})
+$$
+
+### Finite-depth SMB (SPM 1984)
+
+Water depth is included directly in the
+wave growth equations.
+
+$$
+H_s =
+0.283\frac{U^2}{g}
+A_H\tanh\left(\frac{B_H}{A_H}\right)
+$$
+
+$$
+A_H=\tanh(0.530D^{0.75})
+$$
+
+$$
+B_H=0.00565X^{0.5}
+$$
+
+$$
+T =
+7.54\frac{U}{g}
+A_T\tanh\left(\frac{B_T}{A_T}\right)
+$$
+
+$$
+A_T=\tanh(0.833D^{0.375})
+$$
+
+$$
+B_T=0.0379X^{1/3}
+$$
+
+The optional SPM adjusted wind speed is:
+
+$$
+U_A=0.71U_{10}^{1.23}
+$$
+
+### Young & Verhagen (1996)
+
+Finite-depth significant wave height:
+
+$$
+H_s=
+0.241\frac{U_{10}^2}{g}
+\left[
+A_H\tanh\left(\frac{B_H}{A_H}\right)
+\right]^{0.87}
+$$
+
+$$
+A_H=\tanh(0.493D^{0.75})
+$$
+
+$$
+B_H=0.00313X^{0.57}
+$$
+
+Peak wave period:
+
+$$
+T_p=
+7.519\frac{U_{10}}{g}
+\left[
+A_T\tanh\left(\frac{B_T}{A_T}\right)
+\right]^{0.37}
+$$
+
+$$
+A_T=\tanh(0.331D^{1.01})
+$$
+
+$$
+B_T=0.0005215X^{0.73}
+$$
+
+### Dimensionless depth and fetch
+
+$$
+X=\frac{gF}{U^2}
+$$
+
+$$
+D=\frac{gd}{U^2}
+$$
+
+### Original SMB duration relationship
+
+Duration is expressed in hours:
+
+$$
+t_{\min} =
+0.00183\frac{U}{g}
+\exp\left[
+\sqrt{0.0161L^2-0.3692L+2.2024}
++0.8798L
+\right]
+$$
+
+$$
+L=\ln X
+$$
+
+### SPM 1984 duration relationship
+
+Duration is expressed in seconds, then converted
+to hours internally:
+
+$$
+t_{\min}=537\frac{U}{g}
+\left(\frac{gT}{U}\right)^{7/3}
+$$
+
+Young & Verhagen uses the original SMB duration
+relationship as an approximation.
+
+### Starting wave height
+
+The selected wave growth curve is inverted to calculate
+equivalent initial wind duration.
+
+$$
+t_{\mathrm{eff}}=t_0+t_{\mathrm{wind}}
+$$
+
+### Breaking height limitation
+
+$$
+H_{s,b}=0.55h_b
+$$
+
+### Final significant wave height
+
+$$
+H_s=\min(H_{s,f},H_{s,d},H_{s,b})
+$$
+
+### Final wave period
+
+$$
+T=\min(T_f,T_d)
+$$
+
+### Assumptions and limitations
+
+- Wind speed and direction are constant.
+- Fetch is represented by an effective distance.
+- Growth depth represents the average depth along the fetch.
+- The breaking depth may be specified separately.
+- The significant breaker index is fixed at 0.55.
+- Starting waves are assumed compatible with the wind.
+- Young & Verhagen uses an approximate SMB duration law.
+- Peak period Tp is not equivalent to significant period Ts.
+- No separate shoaling, refraction or diffraction is calculated.
+- Incoming swell and physical wave decay are not modelled.
+- Wave period is not transformed by the breaker limit.
+
+### References
+
+- Shore Protection Manual (1977).
+- Shore Protection Manual (1984), equations 3-39 to 3-41.
+- Young & Verhagen (1996), The growth of fetch limited
+  waves in water of finite depth.
+- DOI: 10.1016/S0378-3839(96)00006-3.
+""")
+
+    # --------------------------------------------------
+    # CALCULATE WAVE CONDITIONS
+    # --------------------------------------------------
+
+    try:
+
+        r = calculate(
+
+            model,
+
+            U10,
+
+            F,
+
+            hours,
+
+            d,
+
+            H0,
+
+            breaking_depth,
+
+            adjusted,
+
+            native_spm
+
+        )
+
+    except (ValueError, OverflowError) as error:
+
+        st.warning(str(error))
+
+        return
+
+    # --------------------------------------------------
+    # PERIOD DEFINITION
+    # --------------------------------------------------
+
+    if model == YV:
+
+        period = "Peak period Tp"
+
+    elif model == SMB:
+
+        period = "Significant period Ts"
+
+    else:
+
+        period = "Wave period T (SPM)"
 
     # --------------------------------------------------
     # RESULTS
@@ -485,303 +1588,641 @@ else:
 
     st.header("Results")
 
-    r1, r2, r3 = st.columns(3)
+    a, b, c = st.columns(3)
 
-    r1.metric(
+    a.metric(
+
         "Final significant wave height",
-        f"{hs:.2f} m"
+
+        f"{r['H']:.2f} m"
+
     )
 
-    r2.metric(
-        "Final significant wave period",
-        f"{ts:.2f} s"
+    b.metric(
+
+        period,
+
+        f"{r['T']:.2f} s"
+
     )
 
-    r3.metric(
+    c.metric(
+
         "Controlling limitation",
-        limiting_condition
+
+        r["limit"]
+
     )
 
     st.subheader("Wave height limitations")
 
-    result_data = {
+    st.table({
+
         "Condition": [
+
             "Fetch limited",
+
             "Duration limited",
-            "Depth limited",
-            "Final significant wave height"
+
+            "Breaker limited",
+
+            "Final Hs"
+
         ],
 
-        "Significant wave height (m)": [
-            round(hs_f, 3),
-            round(hs_d, 3),
-            round(hs_b, 3),
-            round(hs, 3)
-        ]
-    }
+        "Hs (m)": [
 
-    st.table(result_data)
+            round(r["Hf"], 3),
+
+            round(r["Hd"], 3),
+
+            round(r["Hb"], 3),
+
+            round(r["H"], 3)
+
+        ]
+
+    })
+
+    # --------------------------------------------------
+    # WAVE PERIOD
+    # --------------------------------------------------
 
     st.subheader("Wave period")
 
     st.write(
-        f"Fetch-limited period: **{ts_f:.2f} s**"
+
+        f"Fetch-limited {period}: "
+
+        f"**{r['Tf']:.2f} s**"
+
     )
 
     st.write(
-        f"Duration-limited period: **{ts_d:.2f} s**"
+
+        f"Duration-limited {period}: "
+
+        f"**{r['Td']:.2f} s**"
+
     )
 
     st.write(
-        f"Final significant wave period: **{ts:.2f} s**"
+
+        f"Final {period}: "
+
+        f"**{r['T']:.2f} s**"
+
     )
 
-    st.write(
-        f"Equivalent duration fetch: "
-        f"**{fetch_duration_m / 1000:.2f} km**"
-    )
+    if math.isfinite(r["Fe"]):
 
+        fe = f"{r['Fe'] / 1000:.2f} km"
 
-    # --------------------------------------------------
-    # CHART: SIGNIFICANT WAVE HEIGHT VS DURATION
-    # --------------------------------------------------
+    else:
 
-    st.header("Significant wave height versus wind duration")
-
-    # X-axis ends exactly one hour after entered duration
-    max_duration = duration_hours + 1.0
-
-    duration_range = np.linspace(
-        0.05,
-        max_duration,
-        400
-    )
-
-    # Duration-limited Hs for every duration
-    hs_duration_curve = np.array([
-        duration_limited_values(U, t)[1]
-        for t in duration_range
-    ])
-
-    # Fetch limit is constant for selected fetch
-    hs_fetch_line = np.full(
-        len(duration_range),
-        hs_f
-    )
-
-    # Depth limit is constant for selected depth
-    hs_depth_line = np.full(
-        len(duration_range),
-        hs_b
-    )
-
-    # Final constrained Hs at every duration
-    hs_final_curve = np.minimum(
-        hs_duration_curve,
-        np.minimum(
-            hs_fetch_line,
-            hs_depth_line
+        fe = (
+            "Saturated "
+            "(no finite equivalent fetch)"
         )
+
+    st.write(
+
+        f"Equivalent duration fetch: **{fe}**"
+
     )
 
-    # Selected-duration marker
-    selected_hs = hs_final_at_duration(
-        U,
-        fetch_m,
-        duration_hours,
-        depth_m
+    st.caption(
+
+        f"Model wind: {r['U']:.2f} m/s | "
+
+        f"{duration_label(model, native_spm)}"
+
     )
 
-    # Ensure marker matches headline result
-    assert abs(selected_hs - hs) < 1e-9
+    # --------------------------------------------------
+    # INITIAL WAVE CONDITIONS
+    # --------------------------------------------------
 
-    # Create chart
-    fig, ax = plt.subplots(figsize=(10, 5))
+    st.subheader("Starting wave conditions")
 
-    ax.plot(
-        duration_range,
-        hs_duration_curve,
-        linestyle="--",
-        linewidth=1.5,
-        label="Duration-only potential"
+    a, b, c, dcol = st.columns(4)
+
+    a.metric(
+
+        "Starting Hs",
+
+        f"{H0:.3f} m"
+
     )
 
-    ax.plot(
-        duration_range,
-        hs_fetch_line,
-        linestyle=":",
-        linewidth=1.8,
-        label="Fetch limit"
+    b.metric(
+
+        "Equivalent initial duration",
+
+        f"{r['t0']:.3f} h"
+
     )
 
-    ax.plot(
-        duration_range,
-        hs_depth_line,
-        linestyle="-.",
-        linewidth=1.8,
-        label="Depth limit"
+    c.metric(
+
+        "Actual wind duration",
+
+        f"{hours:.2f} h"
+
     )
 
-    ax.plot(
-        duration_range,
-        hs_final_curve,
-        linewidth=3,
-        label="Final constrained Hs"
+    dcol.metric(
+
+        "Effective wind duration",
+
+        f"{r['te']:.3f} h"
+
     )
 
-    ax.scatter(
-        duration_hours,
-        selected_hs,
-        s=85,
-        zorder=5,
-        label="Selected duration: final Hs"
+    # --------------------------------------------------
+    # WAVE GROWTH GRAPH
+    # --------------------------------------------------
+
+    st.header(
+        "Significant wave height versus duration"
     )
 
-    ax.axvline(
-        duration_hours,
-        linestyle="--",
-        linewidth=1,
-        alpha=0.6
+    fig = make_chart(
+
+        model,
+
+        hours,
+
+        d,
+
+        r,
+
+        native_spm
+
     )
-
-    ax.set_xlabel("Wind duration (hours)")
-    ax.set_ylabel("Significant wave height Hs (m)")
-
-    ax.set_title(
-        "SMB Significant Wave Height versus Wind Duration"
-    )
-
-    ax.set_xlim(
-        0,
-        duration_hours + 1.0
-    )
-
-    ax.grid(True, alpha=0.3)
-    ax.legend()
-
-    fig.tight_layout()
 
     st.pyplot(fig)
 
     plt.close(fig)
 
     st.caption(
-        "The x-axis ends one hour after the entered wind duration. "
-        "The final constrained curve is the lowest of the "
-        "duration-only, fetch and depth limits."
+
+        "Elapsed time starts at zero and ends "
+        "one hour beyond the selected wind duration. "
+        "The final curve is the lowest of the fetch, "
+        "duration and breaker limits."
+
     )
 
-
     # --------------------------------------------------
-    # CSV DOWNLOAD
+    # CSV EXPORT
     # --------------------------------------------------
 
     st.header("Export results")
 
-    csv_buffer = io.StringIO()
-    writer = csv.writer(csv_buffer)
+    csv_data = make_csv(
 
-    writer.writerow(["Parameter", "Value", "Unit"])
+        model,
 
-    writer.writerow([
-        "Wind speed",
+        U10,
+
         wind_value,
-        wind_unit
-    ])
 
-    writer.writerow([
-        "Wind speed converted",
-        U,
-        "m/s"
-    ])
+        wind_unit,
 
-    writer.writerow([
-        "Fetch",
         fetch_value,
-        fetch_unit
-    ])
 
-    writer.writerow([
-        "Fetch converted",
-        fetch_m,
-        "m"
-    ])
+        fetch_unit,
 
-    writer.writerow([
-        "Wind duration",
-        duration_hours,
-        "hours"
-    ])
+        F,
 
-    writer.writerow([
-        "Breaking depth",
-        depth_m,
-        "m"
-    ])
+        hours,
 
-    writer.writerow([
-        "Breaker index",
-        GAMMA_BR,
-        "-"
-    ])
+        d,
 
-    writer.writerow([
-        "Fetch-limited Hs",
-        hs_f,
-        "m"
-    ])
+        breaking_depth,
 
-    writer.writerow([
-        "Duration-limited Hs",
-        hs_d,
-        "m"
-    ])
+        adjusted,
 
-    writer.writerow([
-        "Depth-limited Hs",
-        hs_b,
-        "m"
-    ])
+        native_spm,
 
-    writer.writerow([
-        "Final Hs",
-        hs,
-        "m"
-    ])
+        r
 
-    writer.writerow([
-        "Fetch-limited Ts",
-        ts_f,
-        "s"
-    ])
-
-    writer.writerow([
-        "Duration-limited Ts",
-        ts_d,
-        "s"
-    ])
-
-    writer.writerow([
-        "Final Ts",
-        ts,
-        "s"
-    ])
-
-    writer.writerow([
-        "Equivalent duration fetch",
-        fetch_duration_m,
-        "m"
-    ])
-
-    writer.writerow([
-        "Controlling limitation",
-        limiting_condition,
-        ""
-    ])
+    )
 
     st.download_button(
+
         label="Download results as CSV",
-        data=csv_buffer.getvalue(),
-        file_name="smb_wave_results.csv",
+
+        data=csv_data,
+
+        file_name="wave_model_results.csv",
+
         mime="text/csv"
+
     )
+
+
+# --------------------------------------------------
+# NUMERICAL TESTS
+# --------------------------------------------------
+
+def self_test():
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+
+    import matplotlib.pyplot as plt
+
+    # Test against independently evaluated examples.
+
+    expected = {
+
+        SMB: 0.654387579789812,
+
+        SPM: 0.4450584227777887
+
+    }
+
+    for model, value in expected.items():
+
+        H, _ = fetch_values(
+
+            model,
+
+            9.010303,
+
+            14400,
+
+            3.5
+
+        )
+
+        assert math.isclose(
+
+            H,
+
+            value,
+
+            rel_tol=1e-10
+
+        )
+
+    # Test all model combinations.
+
+    for model in MODELS:
+
+        adjustment_options = (
+
+            [False, True]
+
+            if model == SPM
+
+            else [False]
+
+        )
+
+        for adjusted in adjustment_options:
+
+            duration_options = (
+
+                [False, True]
+
+                if model == SPM
+
+                else [True]
+
+            )
+
+            for native in duration_options:
+
+                U = model_wind(
+
+                    model,
+
+                    9.01,
+
+                    adjusted
+
+                )
+
+                H, T = fetch_values(
+
+                    model,
+
+                    U,
+
+                    14400,
+
+                    3.5
+
+                )
+
+                # Duration inversion.
+
+                for F in (100, 14400, 50000):
+
+                    dur = minimum_duration(
+
+                        model, U, F, 3.5, native
+
+                    )
+
+                    back = equivalent_fetch(
+
+                        model, U, dur, 3.5, native
+
+                    )
+
+                    assert math.isclose(
+
+                        back,
+
+                        F,
+
+                        rel_tol=1e-9
+
+                    )
+
+                # Starting wave height inversion.
+
+                for fraction in (0.01, 0.2, 0.9):
+
+                    H0 = H * fraction
+
+                    r = calculate(
+
+                        model,
+
+                        9.01,
+
+                        14400,
+
+                        0,
+
+                        3.5,
+
+                        H0,
+
+                        adjusted=adjusted,
+
+                        native_spm=native
+
+                    )
+
+                    assert math.isclose(
+
+                        r["H"],
+
+                        H0,
+
+                        rel_tol=1e-9
+
+                    )
+
+                # Test chart consistency.
+
+                r = calculate(
+
+                    model,
+
+                    9.01,
+
+                    14400,
+
+                    5.333333,
+
+                    3.5,
+
+                    0.04,
+
+                    adjusted=adjusted,
+
+                    native_spm=native
+
+                )
+
+                t, hd, hf, hb, h = chart_data(
+
+                    model,
+
+                    5.333333,
+
+                    3.5,
+
+                    r,
+
+                    native
+
+                )
+
+                assert math.isclose(
+
+                    h[0],
+
+                    0.04,
+
+                    abs_tol=1e-10
+
+                )
+
+                assert np.all(h <= hf)
+
+                assert np.all(h <= hb)
+
+                assert np.all(
+
+                    np.diff(h) >= -1e-10
+
+                )
+
+                assert t[-1] == 6.333333
+
+                # Test actual graph rendering.
+
+                fig = make_chart(
+
+                    model,
+
+                    5.333333,
+
+                    3.5,
+
+                    r,
+
+                    native
+
+                )
+
+                fig.canvas.draw()
+
+                plt.close(fig)
+
+                # Test CSV export.
+
+                data = make_csv(
+
+                    model,
+
+                    9.01,
+
+                    9.01,
+
+                    "m/s",
+
+                    14.4,
+
+                    "km",
+
+                    14400,
+
+                    5.333333,
+
+                    3.5,
+
+                    3.5,
+
+                    adjusted,
+
+                    native,
+
+                    r
+
+                )
+
+                assert model in data
+
+                assert "Final Hs" in data
+
+                # Invalid starting wave height.
+
+                try:
+
+                    calculate(
+
+                        model,
+
+                        9.01,
+
+                        14400,
+
+                        4,
+
+                        3.5,
+
+                        100
+
+                    )
+
+                    raise AssertionError(
+
+                        "Invalid initial height accepted."
+
+                    )
+
+                except ValueError:
+
+                    pass
+
+    # Test SPM saturation.
+
+    assert math.isinf(
+
+        equivalent_fetch(
+
+            SPM, 9.01, 100, 3.5, True
+
+        )
+
+    )
+
+    # Test zero fetch.
+
+    assert fetch_values(
+
+        YV, 9.01, 0, 3.5
+
+    ) == (0, 0)
+
+    # Independent Young & Verhagen energy and
+    # frequency formulation.
+
+    U = 9.01
+    F = 14400
+    d = 3.5
+
+    X = G * F / U**2
+    D = G * d / U**2
+
+    a = math.tanh(0.493 * D**0.75)
+
+    b = math.tanh(0.331 * D**1.01)
+
+    e = 0.00364 * (
+
+        a * math.tanh(
+
+            0.00313 * X**0.57 / a
+
+        )
+
+    )**1.74
+
+    nu = 0.133 * (
+
+        b * math.tanh(
+
+            0.0005215 * X**0.73 / b
+
+        )
+
+    )**(-0.37)
+
+    H, T = fetch_values(
+
+        YV, U, F, d
+
+    )
+
+    assert math.isclose(
+
+        H,
+
+        4 * math.sqrt(e) * U**2 / G,
+
+        rel_tol=0.002
+
+    )
+
+    assert math.isclose(
+
+        T,
+
+        U / (G * nu),
+
+        rel_tol=0.002
+
+    )
+
+    print(
+
+        "All model, inversion, edge-case, "
+        "chart and CSV tests passed."
+
+    )
+
+
+# --------------------------------------------------
+# RUN APPLICATION
+# --------------------------------------------------
+
+if __name__ == "__main__":
+
+    if "--self-test" in sys.argv:
+
+        self_test()
+
+    else:
+
+        main()
